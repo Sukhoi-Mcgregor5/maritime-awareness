@@ -1,0 +1,9 @@
+[Unit]
+Description=Update Maritime Awareness from GitHub
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/maritime-update
+TimeoutStartSec=900
+Nice=10

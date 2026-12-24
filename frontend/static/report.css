@@ -1,0 +1,4 @@
+@font-face{font-family:Plex;src:url(vendor/plex-sans-400.woff2)}@font-face{font-family:Plex;font-weight:600;src:url(vendor/plex-sans-600.woff2)}
+body{font:14px/1.5 Plex,system-ui,sans-serif;color:#15202a;background:#fff;max-width:780px;margin:32px auto;padding:0 24px}h1{font-size:26px;margin:0}h2{font-size:16px;margin:26px 0 8px;border-bottom:1px solid #c9d3da;padding-bottom:4px}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:5px 12px 5px 0;vertical-align:top;border-bottom:1px solid #e6ebee}th{font-weight:600}td:first-child{color:#54636f;width:170px}.sub{color:#54636f}svg{width:100%;border:1px solid #c9d3da;margin-top:6px}
+button{float:right;font:inherit;padding:7px 14px;border:1px solid #9fb0bb;border-radius:5px;background:#fff;cursor:pointer}h2,tr{break-after:avoid;break-inside:avoid}@media print{button{display:none}body{margin:0}}

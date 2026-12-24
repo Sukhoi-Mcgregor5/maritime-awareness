@@ -1,55 +1,36 @@
-from pydantic import field_validator
-from pydantic_settings import BaseSettings
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = Path(__file__).parent
 
 
 class Settings(BaseSettings):
-    database_url: str = "postgresql+asyncpg://maritime:maritime_pass@localhost:5432/maritime_awareness"
+    model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
 
-    @field_validator("database_url", mode="before")
-    @classmethod
-    def normalise_db_url(cls, v: str) -> str:
-        """Accept Railway/Supabase postgres:// URLs and convert to asyncpg dialect."""
-        if v.startswith("postgres://"):
-            v = "postgresql+asyncpg://" + v[len("postgres://"):]
-        elif v.startswith("postgresql://") and "+asyncpg" not in v:
-            v = "postgresql+asyncpg://" + v[len("postgresql://"):]
-        # Strip pgbouncer parameter — asyncpg handles it natively
-        v = v.replace("?pgbouncer=true", "").replace("&pgbouncer=true", "")
-        return v
-    api_host: str = "0.0.0.0"
-    api_port: int = 8000
-    debug: bool = False
-    sql_echo: bool = False
-
-    # Anthropic
+    live_feeds: bool = True
+    ais_contact: str = ""                   # URL or email sent to Open Waters in the User-Agent (required from 2027-02-01)
+    telegram_bot_token: str = ""            # Jarvis's bot, for sign-in messages
+    telegram_allowed_chat_id: str = ""
     anthropic_api_key: str = ""
+    analyst_model: str = "claude-haiku-5-5"
+    analyst_daily_limit: int = 200          # questions per UTC day, all users together
 
-    # AISStream — register free at https://aisstream.io
-    aisstream_api_key: str = ""
-    aisstream_url: str = "wss://stream.aisstream.io/v0/stream"
+    db_path: str = str(ROOT / "var" / "maritime.db")
+    cookie_secure: bool = True              # set false only for http://localhost
+    track_days: int = 14                    # position history kept
+    alert_days: int = 180                   # closed alerts kept
+    live_hours: int = 24                    # a vessel silent for longer leaves the live map
+    egress_budget_gb: float = 1.0           # GCP free tier, per month
 
-    # Seconds between DB flush cycles while messages are accumulating
-    ais_batch_interval: int = 5
-
-    # Max records to buffer before forcing an early flush
-    ais_batch_max: int = 500
-
-    # Detection engine
-    detection_interval_seconds: int = 300   # run detectors every 5 minutes
-
-    # Dark vessel thresholds
-    dark_vessel_silence_minutes:     int = 60  # silent for this long → dark (1 hour)
-    dark_vessel_active_window_hours: int = 6  # vessel must have track points within this window
-    dark_vessel_min_active_points:   int = 10 # minimum recent track points to prove active transmission
-
-    # Loitering thresholds
-    loitering_window_hours:          float = 2.0
-    loitering_min_duration_minutes:  float = 30.0
-    loitering_max_displacement_nm:   float = 1.0
-    loitering_max_avg_sog:           float = 0.5
-
-    class Config:
-        env_file = ".env"
+    # Detection
+    gap_minutes: int = 90
+    loiter_hours: float = 4.0
+    loiter_radius_nm: float = 2.5
+    sts_minutes: int = 120
+    sts_distance_nm: float = 0.27           # 500 m
+    cable_minutes: int = 45
+    watch_flags: str = "IR,KP,SY,RU,CU,VE,BY,MM"   # flag states scored as elevated risk
 
 
 settings = Settings()

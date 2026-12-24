@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up the Maritime Awareness database
+
+[Service]
+Type=oneshot
+User=maritime
+Nice=15
+IOSchedulingClass=idle
+WorkingDirectory=/opt/maritime
+Environment=DB_PATH=/var/lib/maritime/maritime.db
+ExecStart=/opt/maritime/.venv/bin/python -m tools.backup

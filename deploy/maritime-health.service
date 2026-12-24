@@ -1,0 +1,6 @@
+[Unit]
+Description=Restart Maritime Awareness if it stops answering
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'systemctl is-active -q maritime || exit 0; for i in 1 2 3; do curl -fs -m 15 -o /dev/null http://127.0.0.1:8100/healthz && exit 0; sleep 20; done; systemctl restart maritime'

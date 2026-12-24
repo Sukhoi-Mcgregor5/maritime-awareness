@@ -1,92 +1,171 @@
+"""Maritime domain awareness: one process holding the live picture, the detectors and the API."""
+
 import asyncio
+import json
 import logging
+import os
+import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import RedirectResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from starlette.middleware.gzip import GZipMiddleware
 
-from api.anomalies import router as anomalies_router
-from api.investigate import router as investigate_router
-from api.router import router
-from api.sanctions import router as sanctions_router
-from api.vessels import router as vessels_router
-from config import settings
-from database import Base, engine
-from detection.engine import run_detection_engine
-from ingestion.poller import run_poller
+from api import analyst, auth, data
+from config import ROOT, settings
+from database import db
+from detection.engine import Engine
+from fleet import fleet
+from ingestion import digitraffic, geoip, openwaters, reference
+from ontology.models import CHOKEPOINTS, HOTSPOTS
 
-logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("main")
+STATIC = ROOT / "frontend" / "static"
+egress = {"n": 0}
+
+
+async def every(seconds, fn, first=0, retry=None):
+    await asyncio.sleep(first)
+    while True:
+        try:
+            await fn()
+            wait = seconds
+        except Exception:
+            log.exception("%s failed", fn.__name__)
+            wait = retry or seconds
+        await asyncio.sleep(wait)
+
+
+def sent() -> int:
+    """Bytes this machine has sent since boot (everything on it counts towards the free allowance), or 0 if unknown."""
+    try: return sum(int((p / "statistics/tx_bytes").read_text()) for p in Path("/sys/class/net").iterdir() if p.name != "lo")
+    except OSError: return 0
+
+
+async def save():
+    t = time.time()
+    rows, chunks = await fleet.save()
+    n, egress["n"] = egress["n"], 0
+    if tx := sent():
+        last = await asyncio.to_thread(db.get, "nic_tx", tx)
+        n = tx - last if tx >= last else tx          # the counter restarts at boot
+        await asyncio.to_thread(db.set, "nic_tx", tx)
+    k = "egress:" + time.strftime("%Y-%m")
+    await asyncio.to_thread(lambda: db.set(k, db.get(k, 0) + n))
+    log.info("saved %d vessels, %d track chunks in %.1fs", rows, chunks, time.time() - t)
+
+
+async def housekeeping():
+    fleet.evict()
+    await fleet.purge()
+
+
+async def listings():
+    if time.time() - (db.get("listings_ts") or 0) < 20 * 3600: return
+    rows = await reference.fetch_listings()
+    if len(rows) < 5000: raise RuntimeError(f"only {len(rows)} listings; keeping the previous set")
+    await asyncio.to_thread(db.replace_all, "DELETE FROM listings", "INSERT OR REPLACE INTO listings VALUES(?,?,?,?,?,?,?,?,?)", rows)
+    db.set("listings_ts", int(time.time()))
+    fleet.set_listings(await db.aread("SELECT * FROM listings"))
+    log.info("sanctions list refreshed: %d vessels", len(rows))
+
+
+async def locations(): await asyncio.to_thread(geoip.refresh)
+
+
+async def hazards():
+    fleet.hazards = await reference.fetch_hazards()
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    poller_task    = asyncio.create_task(run_poller())
-    detection_task = asyncio.create_task(run_detection_engine())
-
+async def lifespan(app):
+    if not db.read("SELECT 1 FROM users") and (pw := os.environ.get("ADMIN_PASSWORD")):
+        db.write("INSERT INTO users VALUES('admin','admin',?,?)", (auth.hash_password(pw), int(time.time())))
+    geoip.load()
+    fleet.load()
+    fleet.engine = Engine(fleet)
+    fleet.engine.load()
+    jobs = [fleet.engine.run(), fleet.engine.writer(), every(600, save, 600), every(3600, housekeeping, 900), every(3600, listings, 2, retry=600),
+            every(1800, hazards, 5), every(900, fleet.record_stats, 240)]
+    if settings.live_feeds:
+        follow = lambda: list(fleet.watch)[:10]
+        jobs += [every(86400, locations, 15, retry=3600), openwaters.stream(list(CHOKEPOINTS.values()), follow, *fleet.feed("Chokepoints"), fleet.watch_changed),
+                 openwaters.stream(list(HOTSPOTS.values()), list, *fleet.feed("Hotspots"), delay=20), digitraffic.poll(*fleet.feed("Finland")), every(1800, fleet.engine.recheck_gaps, 1200)]
+    tasks = [asyncio.create_task(j) for j in jobs]
     yield
-
-    for task, name in [(poller_task, "AIS poller"), (detection_task, "detection engine")]:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            logger.info("%s stopped", name)
-
-    await engine.dispose()
+    for t in tasks: t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await save()
+    log.info("state saved, stopping")
 
 
-app = FastAPI(
-    title="Maritime Domain Awareness",
-    description="Maritime situational awareness and anomaly detection system",
-    version="0.1.0",
-    lifespan=lifespan,
-)
-
-app.include_router(router, prefix="/api/v1")
-app.include_router(vessels_router, prefix="/api/v1")
-app.include_router(anomalies_router, prefix="/api/v1")
-app.include_router(investigate_router, prefix="/api/v1")
-app.include_router(sanctions_router, prefix="/api/v1")
+app = FastAPI(title="Maritime Domain Awareness", version="2.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(auth.router, prefix="/api")
+app.include_router(data.router, prefix="/api")
+app.include_router(analyst.router, prefix="/api")
 
 
-@app.get("/api/v1/health", tags=["health"])
-async def health():
-    return {"status": "ok"}
+@app.get("/healthz")
+def healthz():
+    stale = not fleet.last_msg or time.time() - fleet.last_msg > 1500
+    return JSONResponse({"ok": not stale}, 503 if stale and time.time() - fleet.started > 600 else 200)
 
 
-@app.get("/", include_in_schema=False)
-async def root():
-    return RedirectResponse(url="/static/index.html")
+@app.get("/")
+def index(): return FileResponse(STATIC / "index.html")
 
 
-@app.get("/map", include_in_schema=False)
-async def map_view():
-    return RedirectResponse(url="/static/map.html")
+@app.get("/report")
+def report(): return FileResponse(STATIC / "report.html")
 
 
-@app.get("/chat", include_in_schema=False)
-async def chat_view():
-    return RedirectResponse(url="/static/chat.html")
+@app.get("/cables.json")
+def cables(): return FileResponse(ROOT / "data" / "cables.json", headers={"Cache-Control": "public, max-age=604800"})
 
 
-@app.get("/chat", include_in_schema=False)
-async def chat_page():
-    return FileResponse("frontend/chat.html")
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+CSP = ("default-src 'self'; script-src 'self'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.openseamap.org https://geo.vliz.be https://*.basemaps.cartocdn.com; "
+       "connect-src 'self' https://*.cartocdn.com https://basemaps.cartocdn.com https://*.openseamap.org https://geo.vliz.be https://*.open-meteo.com https://ais.openwaters.io; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
-app.mount("/static", StaticFiles(directory="frontend/static"), name="static")
+class Edge:
+    """Security headers, cache policy and an outbound byte count (the free tier has a monthly allowance)."""
+
+    def __init__(self, app): self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http": return await self.app(scope, receive, send)
+        path = scope["path"]
+
+        async def out(m):
+            if m["type"] == "http.response.start":
+                h = m["headers"] = list(m.get("headers", []))
+                have = {k.lower() for k, _ in h}
+                h += [(b"content-security-policy", CSP.encode()), (b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"same-origin"),
+                      (b"strict-transport-security", b"max-age=31536000")]
+                if b"cache-control" not in have:
+                    h.append((b"cache-control", b"public, max-age=31536000, immutable" if path.startswith("/static/vendor/") else b"no-cache" if not path.startswith("/api") else b"no-store"))
+                egress["n"] += 400
+            elif m["type"] == "http.response.body": egress["n"] += len(m.get("body", b""))
+            await send(m)
+        await self.app(scope, receive, out)
+
+
+app.add_middleware(GZipMiddleware, minimum_size=800, compresslevel=5)
+app.add_middleware(Edge)
+
+
+@app.exception_handler(Exception)
+async def crash(request: Request, exc: Exception):
+    log.exception("unhandled error on %s", request.url.path, exc_info=exc)
+    return JSONResponse({"detail": "Internal error"}, 500)
 
 
 if __name__ == "__main__":
-    uvicorn.run(
-        "main:app",
-        host=settings.api_host,
-        port=settings.api_port,
-        reload=settings.debug,
-    )
+    import uvicorn
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8000)), proxy_headers=True, forwarded_allow_ips="127.0.0.1", access_log=False)

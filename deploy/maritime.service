@@ -1,0 +1,35 @@
+[Unit]
+Description=Maritime Awareness
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=maritime
+WorkingDirectory=/opt/maritime
+EnvironmentFile=/etc/maritime.env
+Environment=DB_PATH=/var/lib/maritime/maritime.db HOST=127.0.0.1 PORT=8100 PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2
+ExecStart=/opt/maritime/.venv/bin/python main.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
+StateDirectory=maritime
+StateDirectoryMode=0700
+# Shares a 1 GB machine with Jarvis, which comes first
+MemoryHigh=360M
+MemoryMax=440M
+MemorySwapMax=300M
+CPUWeight=40
+OOMScoreAdjust=500
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

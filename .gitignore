@@ -28,9 +28,6 @@ env/
 .DS_Store
 Thumbs.db
 
-# Alembic
-alembic/versions/*.pyc
-
 # Logs
 *.log
 
@@ -38,3 +35,7 @@ alembic/versions/*.pyc
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Runtime data and secrets
+var/
+.credentials
