@@ -83,21 +83,6 @@ def logout(request: Request, response: Response):
 def me(u: dict = Depends(current)): return u
 
 
-class NewPassword(BaseModel):
-    old: str = Field(max_length=256)
-    new: str = Field(min_length=10, max_length=256)
-
-
-@router.post("/password")
-def change_password(p: NewPassword, request: Request, u: dict = Depends(current)):
-    if not check_password(p.old, db.read("SELECT hash FROM users WHERE name=?", (u["name"],))[0]["hash"]):
-        raise HTTPException(400, "Current password is wrong")
-    db.write("UPDATE users SET hash=? WHERE name=?", (hash_password(p.new), u["name"]))
-    db.write("DELETE FROM sessions WHERE user=? AND token!=?", (u["name"], _digest(request.cookies[COOKIE])))
-    audit(u["name"], "password_changed")
-    return {"ok": True}
-
-
 router.include_router(access.make_router(need("admin")))
 
 

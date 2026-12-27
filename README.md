@@ -29,7 +29,7 @@ The server runs `maritime.service` behind Caddy, which gets its own HTTPS certif
 - Settings: `/etc/maritime.env` (then `systemctl restart maritime`)
 - Data: `/var/lib/maritime`, with the last three daily backups in `backup/` on the same disk
 - Sign-in messages use Jarvis's Telegram bot: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_CHAT_ID` in `/etc/maritime.env`, copied from Jarvis's `.env`. Copy them again if the bot token changes.
-- Reset a password: `cd /opt/maritime && echo 'new-password' | sudo -u maritime env DB_PATH=/var/lib/maritime/maritime.db .venv/bin/python -m tools.set_password admin`
+- Passwords cannot be changed in the app. Reset one on the server: `cd /opt/maritime && echo 'new-password' | sudo -u maritime env DB_PATH=/var/lib/maritime/maritime.db .venv/bin/python -m tools.set_password admin`
 - The address is built from the machine's IP. It changes if the VM is stopped and started; a reboot keeps it.
 
 ## Limits

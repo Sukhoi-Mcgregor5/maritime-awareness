@@ -201,6 +201,7 @@ def test_api():
         for p in ("/api/pulse", "/api/analytics", "/api/system", "/api/audit", "/api/vessels?sort=flag", "/api/search?q=evil", "/api/layers/interference", "/healthz", "/api/vessels/250000001/track"):
             assert c.get(p).status_code == 200, p
         assert c.get("/api/vessels?sort=__class__").status_code == 422
+        assert c.post("/api/password", json={"old": "correct-horse-battery", "new": "something-else-1"}).status_code in (404, 405)
         c.post("/api/users", json={"name": "bob", "role": "viewer", "password": "0123456789a"}); c.post("/api/logout")
         c.post("/api/login", json={"username": "bob", "password": "0123456789a"})
         assert c.get("/api/users").status_code == 403 and c.put("/api/watch/250000001", json={}).status_code == 403
