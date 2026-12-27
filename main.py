@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
@@ -26,6 +27,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("main")
 STATIC = ROOT / "frontend" / "static"
 egress = {"n": 0}
+MAX_BODY = 1 << 20
 
 
 async def every(seconds, fn, first=0, retry=None):
@@ -153,11 +155,22 @@ class Edge:
                 egress["n"] += 400
             elif m["type"] == "http.response.body": egress["n"] += len(m.get("body", b""))
             await send(m)
+        # Bodies are read into memory before the sign-in check, so limit them here. Browsers always state a length.
+        have = dict(scope["headers"])
+        n = have.get(b"content-length", b"0")
+        if b"transfer-encoding" in have or not n.isdigit() or int(n) > MAX_BODY:
+            return await JSONResponse({"detail": "Request too large"}, 413, {"Connection": "close"})(scope, receive, out)
         await self.app(scope, receive, out)
 
 
 app.add_middleware(GZipMiddleware, minimum_size=800, compresslevel=5)
 app.add_middleware(Edge)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(request: Request, exc: RequestValidationError):
+    """Never repeats what was sent: it can hold a password, be huge, or not be valid JSON."""
+    return JSONResponse({"detail": [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]}, 422)
 
 
 @app.exception_handler(Exception)

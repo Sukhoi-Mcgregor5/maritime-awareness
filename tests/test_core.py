@@ -252,3 +252,14 @@ def test_access_log(monkeypatch):
     assert "hunter2" not in b.get("/api/access.csv").text
     access._open.clear(); a.get("/api/me"); assert len(sent) == 4          # a server restart is not a new visit
     b.post("/api/users/sam/signout"); assert a.get("/api/me").status_code == 401
+
+
+def test_request_limits():
+    import main
+    from fastapi.testclient import TestClient
+    c = TestClient(main.app)
+    r = c.post("/api/login", json={"username": "a" * 5000, "password": "x"})
+    assert r.status_code == 422 and len(r.content) < 500                    # errors never repeat the input
+    r = c.post("/api/login", json={"username": "a" * 2_000_000, "password": "x"})
+    assert r.status_code == 413 and len(r.content) < 100
+    assert c.post("/api/login", content=iter([b"{}"])).status_code == 413    # no stated length
