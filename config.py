@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
 
     live_feeds: bool = True
+    lookups: bool = True                    # on-demand calls to outside services (imagery, weather, news); off in tests
     ais_contact: str = ""                   # URL or email sent to Open Waters in the User-Agent (required from 2027-02-01)
     telegram_bot_token: str = ""            # Jarvis's bot, for sign-in messages
     telegram_allowed_chat_id: str = ""

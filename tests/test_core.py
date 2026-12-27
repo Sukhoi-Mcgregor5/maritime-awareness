@@ -8,6 +8,7 @@ import time
 os.environ["DB_PATH"] = tempfile.mkdtemp() + "/t.db"
 os.environ["COOKIE_SECURE"] = "false"
 os.environ["LIVE_FEEDS"] = "false"
+os.environ["LOOKUPS"] = "false"
 
 import pytest
 from database import db

@@ -11,7 +11,9 @@ NAV = {0: "Under way using engine", 1: "At anchor", 2: "Not under command", 3: "
 
 ALERT_TYPES = {"listed": "Sanctioned vessel present", "dark": "AIS gap", "sts": "Possible ship-to-ship transfer", "loiter": "Loitering",
                "jump": "Position anomaly", "identity": "Identity change", "zone": "Zone activity",
-               "cable": "Slow over cable corridor", "distress": "Distress beacon", "watch": "Watchlist movement"}
+               "cable": "Slow over cable corridor", "distress": "Distress beacon", "watch": "Watchlist movement",
+               "unseen": "Ship on radar without AIS", "absent": "Not where it reports", "draught": "Cargo change at sea",
+               "deviation": "Route deviation", "exposure": "Linked to a sanctioned party"}
 
 # Areas analysed on the server: (south, west, north, east). Each group is one live stream of at most 100 square degrees.
 CHOKEPOINTS = {

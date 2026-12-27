@@ -10,11 +10,13 @@ LISTING = {"sanction": (70, "Sanctioned vessel"), "mare.shadow": (50, "Listed as
            "reg.warn": (12, "Regulatory warning on record")}
 EVENTS = {"dark": (15, "AIS gap in last 30 days"), "sts": (15, "Possible ship-to-ship transfer in last 30 days"),
           "identity": (15, "Identity change in last 30 days"), "jump": (10, "Position anomaly in last 30 days"),
-          "cable": (10, "Slow over cable corridor in last 30 days"), "loiter": (5, "Loitering in last 30 days")}
+          "cable": (10, "Slow over cable corridor in last 30 days"), "loiter": (5, "Loitering in last 30 days"),
+          "absent": (20, "Satellite did not find it at its reported position"), "draught": (15, "Draught changed at sea in last 30 days"),
+          "deviation": (5, "Route deviation in last 30 days")}
 WATCH_FLAGS = set(settings.watch_flags.split(","))
 
 
-def score(v, listing: dict | None = None):
+def score(v, listing: dict | None = None, exposure: dict | None = None):
     """(0-100, [[points, reason], ...])"""
     f, now = [], time.time()
     if listing:
@@ -24,6 +26,7 @@ def score(v, listing: dict | None = None):
             if t in LISTING:
                 p, why = LISTING[t]
                 f.append([p if firm else p // 2, why + ("" if firm else " (MMSI match only, unconfirmed)")])
+    if exposure and not (listing and "sanction" in listing["risk"].split(";")): f.append([exposure["points"], exposure["reason"]])
     flag = flag_of(v.mmsi)
     if flag in WATCH_FLAGS:
         f.append([10, f"Flag on watch list ({flag})"])

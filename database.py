@@ -56,6 +56,10 @@ class DB:
         c.execute("PRAGMA cache_size=-6000")
         return c
 
+    def ensure(self, sql):
+        """Create a feature's tables. Called at import, so every statement must be idempotent."""
+        with self._lock: self._w.executescript(sql); self._w.commit()
+
     # -- synchronous
     def read(self, sql, args=()):
         c = getattr(self._local, "c", None)

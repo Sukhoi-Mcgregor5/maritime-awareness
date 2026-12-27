@@ -46,6 +46,7 @@ class Fleet:
         self.l_mmsi: dict[int, str] = {}
         self.watch: dict[int, str] = {}
         self.hazards: list[dict] = []
+        self.exposure: dict[int, dict] = {}      # IMO -> {points, reason}, set by detection.links
         self.engine = None
         self.sources: dict[str, dict] = {}       # feed name -> {up, since, last, error, n}
         self.watch_changed = asyncio.Event()
@@ -93,7 +94,7 @@ class Fleet:
     def rescore(self, v):
         m = self.match(v)
         v.listing = m["id"] if m else None
-        v.risk, factors = risk.score(v, m)
+        v.risk, factors = risk.score(v, m, self.exposure.get(v.imo) if v.imo else None)
         return m, factors
 
     # ---------------------------------------------------------------- live feed

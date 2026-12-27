@@ -67,6 +67,10 @@ class Engine:
         self.queue.put_nowait((now, kind, min(4, severity), v.mmsi, other.mmsi if other else None, v.name or str(v.mmsi),
                                v.lat, v.lon, title, dict(details or {}, type=TYPES[v.type], risk=v.risk, sog=v.sog)))
 
+    def raise_event(self, kind, severity, title, lat, lon, details=None, name="Unidentified ship"):
+        """An alert about something with no MMSI. The caller de-duplicates. Event loop only, like raise_alert."""
+        self.queue.put_nowait((int(time.time()), kind, min(4, severity), None, None, name, lat, lon, title, details or {}))
+
     async def writer(self):
         while True:
             a = await self.queue.get()

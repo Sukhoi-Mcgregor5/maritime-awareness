@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
-from api import analyst, auth, data
+from api import analyst, assess, auth, data, links, signals, space, voyage
 from config import ROOT, settings
 from database import db
 from detection.engine import Engine
@@ -24,6 +24,7 @@ from ontology.models import CHOKEPOINTS, HOTSPOTS
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("main")
+FEATURES = (links, space, voyage, signals, assess)      # each has a router and jobs()
 STATIC = ROOT / "frontend" / "static"
 egress = {"n": 0}
 
@@ -95,6 +96,7 @@ async def lifespan(app):
         follow = lambda: list(fleet.watch)[:10]
         jobs += [every(86400, locations, 15, retry=3600), openwaters.stream(list(CHOKEPOINTS.values()), follow, *fleet.feed("Chokepoints"), fleet.watch_changed),
                  openwaters.stream(list(HOTSPOTS.values()), list, *fleet.feed("Hotspots"), delay=20), digitraffic.poll(*fleet.feed("Finland")), every(1800, fleet.engine.recheck_gaps, 1200)]
+    for m in FEATURES: jobs += m.jobs()
     tasks = [asyncio.create_task(j) for j in jobs]
     yield
     for t in tasks: t.cancel()
@@ -107,6 +109,7 @@ app = FastAPI(title="Maritime Domain Awareness", version="2.0", lifespan=lifespa
 app.include_router(auth.router, prefix="/api")
 app.include_router(data.router, prefix="/api")
 app.include_router(analyst.router, prefix="/api")
+for m in FEATURES: app.include_router(m.router, prefix="/api")
 
 
 @app.get("/healthz")
@@ -129,8 +132,8 @@ def cables(): return FileResponse(ROOT / "data" / "cables.json", headers={"Cache
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
-CSP = ("default-src 'self'; script-src 'self'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.openseamap.org https://geo.vliz.be https://*.basemaps.cartocdn.com; "
-       "connect-src 'self' https://*.cartocdn.com https://basemaps.cartocdn.com https://*.openseamap.org https://geo.vliz.be https://*.open-meteo.com https://ais.openwaters.io; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+CSP = ("default-src 'self'; script-src 'self'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.openseamap.org https://geo.vliz.be https://*.basemaps.cartocdn.com https://planetarycomputer.microsoft.com; "
+       "connect-src 'self' https://*.cartocdn.com https://basemaps.cartocdn.com https://*.openseamap.org https://geo.vliz.be https://*.open-meteo.com https://ais.openwaters.io https://planetarycomputer.microsoft.com; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
 class Edge:
