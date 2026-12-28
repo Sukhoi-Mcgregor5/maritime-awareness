@@ -1,1 +1,1 @@
-{"name":"Maritime Awareness","short_name":"Maritime","start_url":"/","display":"standalone","background_color":"#0c1218","theme_color":"#0c1218","icons":[{"src":"/static/icon.svg","sizes":"any","type":"image/svg+xml"}]}
+{"name":"Maritime Awareness","short_name":"Maritime","start_url":"/","display":"standalone","background_color":"#070b0f","theme_color":"#070b0f","icons":[{"src":"/static/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]}

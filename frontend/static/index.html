@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0c1218">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#070b0f">
 <title>Maritime Awareness</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <link rel="manifest" href="/static/manifest.json">
@@ -13,11 +13,14 @@
 </head>
 <body>
 <main id="login" hidden>
-  <form id="login-form">
-    <img src="/static/icon.svg" alt="" width="40" height="40">
+  <canvas id="globe" aria-hidden="true"></canvas>
+  <form id="login-form" action="/api/login" method="post">
+    <img src="/static/icon.svg" alt="" width="44" height="44">
     <h1>Maritime Awareness</h1>
-    <label>Username<input name="username" autocomplete="username" autocapitalize="none" required></label>
-    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <p class="lead">Live ships, who is behind them, and what they are really doing.</p>
+    <label for="u">Username</label><input id="u" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+    <label for="p">Password</label><div class="pw"><input id="p" name="password" type="password" autocomplete="current-password" required><button type="button" id="peek" class="ghost sm" aria-pressed="false" aria-controls="p">Show</button></div>
+    <p id="caps" class="sm" hidden>Caps Lock is on</p>
     <p class="err" role="alert"></p>
     <button class="primary">Sign in</button>
     <p class="dim sm">Sign-ins and visits are logged with time, IP address, approximate location and device.</p>
@@ -25,29 +28,33 @@
 </main>
 
 <div id="app" hidden>
-  <header>
-    <div class="brand"><img src="/static/icon.svg" alt="" width="22" height="22"><span>Maritime Awareness</span></div>
-    <div class="search"><input id="q" type="search" placeholder="Search name, MMSI, IMO or call sign" aria-label="Search vessels" autocomplete="off"><kbd>/</kbd><div id="hits" hidden></div></div>
-    <div class="status"><span id="feed" class="feed"><i></i><b>Connecting</b></span><span id="counts" class="mono"></span><time id="clock" class="mono"></time><button id="user" class="ghost" aria-haspopup="true"></button></div>
+  <header id="top">
+    <div class="brand"><img src="/static/icon.svg" alt="" width="24" height="24"><span>Maritime Awareness</span></div>
+    <button id="find" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K /"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M15.500 15.500L20 20"/></svg><span>Search ships, companies, ports or commands</span><kbd>/</kbd></button>
+    <div class="status"><span id="feed" class="feed" role="status"><i></i><b>Connecting</b></span><time id="clock" class="mono"></time><button id="user" class="ghost" aria-haspopup="true" aria-expanded="false"></button></div>
   </header>
   <nav id="rail" aria-label="Sections"></nav>
-  <section id="panel" hidden aria-live="off"></section>
+  <section id="left" class="dock" aria-label="Panel" hidden><div class="grab" role="button" tabindex="0" aria-label="Resize panel"></div><div id="panel"></div></section>
   <div id="stage">
-    <div id="map"></div>
-    <div id="tools">
-      <button id="b-layers" title="Map layers" aria-expanded="false">Layers</button>
-      <button id="b-replay" title="Replay past traffic">Replay</button>
-      <div id="layers" class="pop" hidden></div>
+    <div id="strip" class="kpis"></div>
+    <div id="view">
+      <div id="map"></div>
+      <div id="tools" role="toolbar" aria-label="Map tools"></div>
+      <div id="layers" class="pop" role="group" aria-label="Map layers" hidden></div>
+      <div id="legend" role="group" aria-label="Ship types"></div>
+      <div id="replay" role="group" aria-label="Replay" hidden></div>
+      <div id="hint" role="status" hidden></div>
+      <button id="unfocus" hidden>Exit focus</button>
+      <button id="dock-open" hidden>Activity</button>
     </div>
-    <div id="legend"></div>
-    <div id="replay" hidden></div>
-    <div id="hint" hidden></div>
   </div>
-  <aside id="file" hidden aria-label="Vessel file"></aside>
+  <aside id="feeds" aria-label="Activity" hidden></aside>
+  <aside id="right" class="dock" aria-label="Vessel file" hidden><div id="grip" role="separator" aria-orientation="vertical" aria-label="Vessel file width" aria-valuemin="360" aria-valuemax="760" tabindex="0"></div><div class="grab" role="button" tabindex="0" aria-label="Resize vessel file"></div><div id="file"></div></aside>
 </div>
-<div id="toasts" role="status"></div>
+<div id="toasts" role="status" aria-live="polite"></div>
 <div id="menu" class="pop" hidden></div>
 <dialog id="dlg"></dialog>
+<dialog id="pal" aria-label="Search and commands"><div class="pq"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M15.500 15.500L20 20"/></svg><input id="pal-q" type="text" placeholder="Search ships, companies, ports or commands" role="combobox" aria-expanded="true" aria-controls="pal-l" aria-autocomplete="list" autocomplete="off" autocapitalize="none" spellcheck="false" data-1p-ignore data-lpignore="true"><button id="pal-x" class="ghost sm">Close</button></div><div id="pal-l" role="listbox" aria-label="Results"></div></dialog>
 <script src="/static/vendor/maplibre-gl.js" defer></script>
 <script src="/static/app.js" type="module"></script>
 </body>

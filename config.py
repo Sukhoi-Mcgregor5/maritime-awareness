@@ -10,7 +10,7 @@ class Settings(BaseSettings):
 
     live_feeds: bool = True
     lookups: bool = True                    # on-demand calls to outside services (imagery, weather, news); off in tests
-    ais_contact: str = ""                   # URL or email sent to Open Waters in the User-Agent (required from 2027-02-01)
+    ais_contact: str = ""                   # URL or email sent to Open Waters (required from 2027-02-01) and Wikidata in the User-Agent
     telegram_bot_token: str = ""            # Jarvis's bot, for sign-in messages
     telegram_allowed_chat_id: str = ""
     anthropic_api_key: str = ""
@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     sts_minutes: int = 120
     sts_distance_nm: float = 0.27           # 500 m
     cable_minutes: int = 45
+    identity_hours: float = 6               # a new IMO number must last this long to count as a change
     watch_flags: str = "IR,KP,SY,RU,CU,VE,BY,MM"   # flag states scored as elevated risk
 
 

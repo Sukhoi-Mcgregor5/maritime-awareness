@@ -1,14 +1,15 @@
 """Maritime domain awareness: one process holding the live picture, the detectors and the API."""
 
 import asyncio
-import json
 import logging
 import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio.to_thread
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
@@ -27,6 +28,7 @@ log = logging.getLogger("main")
 FEATURES = (links, space, voyage, signals, assess)      # each has a router and jobs()
 STATIC = ROOT / "frontend" / "static"
 egress = {"n": 0}
+MAX_BODY = 1 << 20
 
 
 async def every(seconds, fn, first=0, retry=None):
@@ -66,11 +68,11 @@ async def housekeeping():
 
 
 async def listings():
-    if time.time() - (db.get("listings_ts") or 0) < 20 * 3600: return
+    if time.time() - (await asyncio.to_thread(db.get, "listings_ts") or 0) < 20 * 3600: return
     rows = await reference.fetch_listings()
     if len(rows) < 5000: raise RuntimeError(f"only {len(rows)} listings; keeping the previous set")
     await asyncio.to_thread(db.replace_all, "DELETE FROM listings", "INSERT OR REPLACE INTO listings VALUES(?,?,?,?,?,?,?,?,?)", rows)
-    db.set("listings_ts", int(time.time()))
+    await asyncio.to_thread(db.set, "listings_ts", int(time.time()))
     fleet.set_listings(await db.aread("SELECT * FROM listings"))
     log.info("sanctions list refreshed: %d vessels", len(rows))
 
@@ -84,6 +86,7 @@ async def hazards():
 
 @asynccontextmanager
 async def lifespan(app):
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 16          # each worker thread holds a database connection
     if not db.read("SELECT 1 FROM users") and (pw := os.environ.get("ADMIN_PASSWORD")):
         db.write("INSERT INTO users VALUES('admin','admin',?,?)", (auth.hash_password(pw), int(time.time())))
     geoip.load()
@@ -101,7 +104,9 @@ async def lifespan(app):
     yield
     for t in tasks: t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
-    await save()
+    for step in (fleet.engine.stop, save):
+        try: await step()
+        except Exception: log.exception("%s failed while stopping", step.__name__)
     log.info("state saved, stopping")
 
 
@@ -132,7 +137,7 @@ def cables(): return FileResponse(ROOT / "data" / "cables.json", headers={"Cache
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
-CSP = ("default-src 'self'; script-src 'self'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.openseamap.org https://geo.vliz.be https://*.basemaps.cartocdn.com https://planetarycomputer.microsoft.com; "
+CSP = ("default-src 'self'; script-src 'self'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.openseamap.org https://geo.vliz.be https://*.basemaps.cartocdn.com https://planetarycomputer.microsoft.com https://commons.wikimedia.org https://upload.wikimedia.org; "
        "connect-src 'self' https://*.cartocdn.com https://basemaps.cartocdn.com https://*.openseamap.org https://geo.vliz.be https://*.open-meteo.com https://ais.openwaters.io https://planetarycomputer.microsoft.com; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
@@ -156,11 +161,22 @@ class Edge:
                 egress["n"] += 400
             elif m["type"] == "http.response.body": egress["n"] += len(m.get("body", b""))
             await send(m)
+        # Bodies are read into memory before the sign-in check, so limit them here. Browsers always state a length.
+        have = dict(scope["headers"])
+        n = have.get(b"content-length", b"0")
+        if b"transfer-encoding" in have or not n.isdigit() or int(n) > MAX_BODY:
+            return await JSONResponse({"detail": "Request too large"}, 413, {"Connection": "close"})(scope, receive, out)
         await self.app(scope, receive, out)
 
 
 app.add_middleware(GZipMiddleware, minimum_size=800, compresslevel=5)
 app.add_middleware(Edge)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(request: Request, exc: RequestValidationError):
+    """Never repeats what was sent: it can hold a password, be huge, or not be valid JSON."""
+    return JSONResponse({"detail": [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]}, 422)
 
 
 @app.exception_handler(Exception)

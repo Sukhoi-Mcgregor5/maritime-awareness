@@ -19,7 +19,10 @@ CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ts INTEGER, type TEXT,
 CREATE INDEX IF NOT EXISTS alerts_status ON alerts(status,ts);
 CREATE INDEX IF NOT EXISTS alerts_mmsi ON alerts(mmsi,ts);
 CREATE INDEX IF NOT EXISTS alerts_mmsi2 ON alerts(mmsi2) WHERE mmsi2 IS NOT NULL;
+CREATE INDEX IF NOT EXISTS alerts_ts ON alerts(ts);
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, alert_id INTEGER, mmsi INTEGER, ts INTEGER, user TEXT, body TEXT);
+CREATE INDEX IF NOT EXISTS notes_mmsi ON notes(mmsi) WHERE mmsi IS NOT NULL;
+CREATE INDEX IF NOT EXISTS notes_alert ON notes(alert_id) WHERE alert_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, mmsi INTEGER, ts INTEGER, field TEXT, old TEXT, new TEXT);
 CREATE INDEX IF NOT EXISTS identity_mmsi ON identity(mmsi);
 CREATE TABLE IF NOT EXISTS listings(id TEXT PRIMARY KEY, name TEXT, imo INTEGER, mmsi INTEGER, risk TEXT, datasets TEXT, flag TEXT, url TEXT, aliases TEXT);
@@ -42,18 +45,19 @@ class DB:
         self.path = path
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._lock, self._local = threading.Lock(), threading.local()
-        self._w = self._connect()
+        self._w = self._connect(6000)
         self._w.execute("PRAGMA page_size=16384")
         self._w.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self._w.execute("PRAGMA journal_mode=WAL")
         self._w.executescript(SCHEMA)
         self._w.commit()
 
-    def _connect(self):
+    def _connect(self, cache=1500):
+        """Readers are one per worker thread, so each gets a small page cache."""
         c = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA synchronous=NORMAL")
-        c.execute("PRAGMA cache_size=-6000")
+        c.execute(f"PRAGMA cache_size=-{cache}")
         return c
 
     def ensure(self, sql):
@@ -65,6 +69,11 @@ class DB:
         c = getattr(self._local, "c", None)
         if c is None: c = self._local.c = self._connect()
         return [dict(r) for r in c.execute(sql, args)]
+
+    def stream(self, sql, args=()):
+        """Rows one at a time, for results too large to hold."""
+        self.read("SELECT 1")
+        yield from self._local.c.execute(sql, args)
 
     def write(self, sql, args=(), many=False):
         with self._lock:

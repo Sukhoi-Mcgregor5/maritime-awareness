@@ -3,7 +3,7 @@
 import json
 import zlib
 from functools import lru_cache
-from math import asin, cos, radians, sin, sqrt
+from math import asin, atan2, cos, degrees, radians, sin, sqrt
 
 from config import ROOT
 
@@ -47,6 +47,49 @@ def nearest_cable(lat, lon):
                 d = 60 * sqrt((ax + t * dx) ** 2 + (ay + t * dy) ** 2)
                 if d < best[1]: best = (f["properties"]["name"], d)
     return best
+
+
+def cables_near(track, reach=.1):
+    """[(name, closest NM, times crossed)] of charted cables near a track [(ts, lat, lon, ...)]. Reads the file, like nearest_cable."""
+    la, lo = [p[1] for p in track], [p[2] for p in track]
+    s, n, w, e, k = min(la) - reach, max(la) + reach, min(lo) - 2 * reach, max(lo) + 2 * reach, cos(radians(la[0]))
+    side = lambda a, b, p: (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    pts, out = [(p[2], p[1]) for p in track], []
+    for f in json.loads((DATA / "cables.json").read_text())["features"]:
+        best, hits = 1e9, 0
+        for line in f["geometry"]["coordinates"]:
+            for a, b in zip(line, line[1:]):
+                if max(a[0], b[0]) < w or min(a[0], b[0]) > e or max(a[1], b[1]) < s or min(a[1], b[1]) > n: continue
+                dx, dy = (b[0] - a[0]) * k, b[1] - a[1]
+                for x, y in pts:
+                    t = max(0, min(1, ((x - a[0]) * k * dx + (y - a[1]) * dy) / ((dx * dx + dy * dy) or 1)))
+                    best = min(best, 60 * sqrt(((x - a[0]) * k - t * dx) ** 2 + (y - a[1] - t * dy) ** 2))
+                hits += sum(side(a, b, p) * side(a, b, q) < 0 and side(p, q, a) * side(p, q, b) < 0 for p, q in zip(pts, pts[1:]))
+        if best < 60 * reach: out.append((f["properties"]["name"], best, hits))
+    return out
+
+
+def thin(track, step=.4):
+    """The shape of a track without the wobble of a ship at rest: points at least `step` NM apart, plus the last."""
+    out = track[:1]
+    for p in track[1:]:
+        if nm(*out[-1][1:3], *p[1:3]) >= step: out.append(p)
+    return out + track[-1:] if track and out[-1] is not track[-1] else out
+
+
+def bearing(a, b) -> float:
+    """Course from (lat, lon) a to b over the short distances used here."""
+    return degrees(atan2((b[1] - a[1]) * cos(radians(a[0])), b[0] - a[0])) % 360
+
+
+def reversals(track) -> int:
+    """How often a thinned track turned back on itself (more than 120 degrees)."""
+    c = [bearing(a[1:3], b[1:3]) for a, b in zip(track, track[1:])]
+    n, was = 0, c[0] if c else 0
+    for x in c[1:]:
+        if abs((x - was + 180) % 360 - 180) > 120: n += 1; was = x
+        elif abs((x - was + 180) % 360 - 180) < 45: was = x
+    return n
 
 
 @lru_cache(1)

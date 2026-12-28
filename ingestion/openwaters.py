@@ -25,6 +25,7 @@ _http = httpx.Client(base_url=f"https://{HOST}/v1", headers={"User-Agent": UA}, 
 _lock, _calls, _cache = threading.Lock(), {"area": deque(), "track": deque(), "any": deque()}, {}
 SWEEP = 900       # seconds; keeps the average below the 20 messages a second each stream may use
 _LIMIT = {"area": 15, "track": 10, "any": 90}
+_held = {"until": 0.0}      # refused until then: asking again during a hold only lengthens it
 
 
 class Busy(Exception):
@@ -35,6 +36,7 @@ def _get(path, params, kind="any", ttl=60):
     key, now = (path, tuple(sorted(params.items()))), time.time()
     with _lock:
         if (c := _cache.get(key)) and now - c[0] < ttl: return c[1]
+        if now < _held["until"]: raise Busy("The position network asked us to wait")
         for k in {kind, "any"}:
             q = _calls[k]
             while q and now - q[0] > 60: q.popleft()
@@ -42,6 +44,10 @@ def _get(path, params, kind="any", ttl=60):
         for k in {kind, "any"}: _calls[k].append(now)
         if len(_cache) > 300: _cache.clear()
     r = _http.get(path, params=params)
+    if r.status_code == 429:
+        after = r.headers.get("retry-after", "")
+        _held["until"] = time.time() + (min(7200, int(after)) if after.isdigit() else 60) + 5
+        raise Busy("The position network asked us to wait")
     if r.status_code == 404: data = None
     else:
         r.raise_for_status()

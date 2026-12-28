@@ -7,7 +7,7 @@ import threading
 import time
 from collections import deque
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 import notify
 from database import audit, db
@@ -26,7 +26,15 @@ def device(ua: str) -> str:
           "ChromeOS" if has("CrOS") else "Mac" if has("Macintosh") else "Linux" if has("Linux") else "")
     br = ("Edge" if has("Edg/", "EdgA/", "EdgiOS") else "Opera" if has("OPR/") else "Samsung Internet" if has("SamsungBrowser") else "Firefox" if has("Firefox/", "FxiOS") else
           "Chrome" if has("Chrome/", "CriOS") else "Safari" if has("Safari/") else "")
-    return " on ".join(x for x in (br, os) if x) or re.sub(r"[^\w ./-]", "", ua)[:40] or "Unknown device"
+    return " on ".join(x for x in (br, os) if x) or re.sub(r"[^\w -]", "", ua)[:40] or "Unknown device"
+
+
+def may_manage(name: str, u: dict):
+    """An admin cannot act on an older admin: removing the owner and adding the name again would be a password change."""
+    t = {r["name"]: r for r in db.read("SELECT name,role,ts FROM users WHERE name IN (?,?)", (name, u["name"]))}
+    if name not in t: raise HTTPException(404, "No such user")
+    if u["name"] not in t: raise HTTPException(401, "Sign in required")
+    if name != u["name"] and t[name]["role"] == "admin" and t[name]["ts"] <= t[u["name"]]["ts"]: raise HTTPException(403, "This admin account is older than yours, so it can only be managed on the server")
 
 
 def client(request: Request) -> tuple[str, str]:
@@ -62,7 +70,8 @@ def refused(name: str, request: Request, blocked=False):
         k = f"{ip} {blocked}"
         if len(_refused) >= 10 or now - _told.get(k, 0) < 3600 or not (known or blocked): return
         _refused.append(now); _told[k] = now
-    notify.send(f"Maritime: {'sign-ins blocked for 15 minutes after repeated failures' if blocked else 'wrong password'} ({who})\n{_where(ip)}\n{dev}, IP {ip}")
+        last = len(_refused) == 10
+    notify.send(f"Maritime: {'sign-ins blocked for 15 minutes after repeated failures' if blocked else 'wrong password'} ({who})\n{_where(ip)}\n{dev}, IP {ip}" + ("\nMore refused sign-ins in the next hour will only be listed under Access" if last else ""))
 
 
 def touch(user: str, request: Request, session: str):
@@ -109,7 +118,7 @@ def make_router(admin):
     router = APIRouter(tags=["access"], dependencies=[Depends(admin)])
 
     @router.get("/access")
-    def access(user: str = "", event: str = "", offset: int = 0):
+    def access(user: str = "", event: str = "", offset: int = Query(0, ge=0, le=10**9)):
         return rows(user, event, 100, offset) | {"telegram": notify.enabled(), "telegram_error": notify.status["error"],
                                                 "users": [r["user"] for r in db.read("SELECT DISTINCT user FROM access ORDER BY 1")]}
 
@@ -119,8 +128,8 @@ def make_router(admin):
         w = csv.writer(f)
         w.writerow(["started_utc", "last_active_utc", "user", "event", "place", "network", "ip", "device"])
         iso = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t))
-        safe = lambda s: "'" + s if s[:1] in ("=", "+", "-", "@") else s
-        for r in rows(user, event, 50000)["items"]: w.writerow([iso(r["ts"]), iso(r["last"]), r["user"], r["event"], r["place"], safe(r["network"]), r["ip"], safe(r["device"])])
+        safe = lambda s: "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+        for r in rows(user, event, 50000)["items"]: w.writerow([iso(r["ts"]), iso(r["last"]), *(safe(r[k]) for k in ("user", "event", "place", "network", "ip", "device"))])
         return Response(f.getvalue(), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="access-log.csv"'})
 
     @router.post("/access/test")
@@ -131,7 +140,9 @@ def make_router(admin):
 
     @router.post("/users/{name}/signout")
     def sign_out(name: str, u: dict = Depends(admin)):
-        db.write("DELETE FROM sessions WHERE user=?" + (" AND 0" if name == u["name"] else ""), (name,))
+        may_manage(name, u)
+        if name == u["name"]: raise HTTPException(400, "Use the sign-out button for your own account")
+        db.write("DELETE FROM sessions WHERE user=?", (name,))
         audit(u["name"], "user_signed_out", name)
         return {"ok": True}
     return router

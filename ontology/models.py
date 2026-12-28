@@ -85,9 +85,9 @@ class Vessel:
     """Current state of one MMSI. Times are Unix seconds. Slots keep ~50k of these small."""
 
     __slots__ = ("mmsi", "name", "imo", "callsign", "type", "length", "beam", "draught", "dest", "eta", "klass",
-                 "lat", "lon", "sog", "cog", "hdg", "nav", "ts", "first_seen", "static_ts", "events", "listing", "risk", "src", "via", "rx",
+                 "lat", "lon", "sog", "cog", "hdg", "nav", "ts", "first_seen", "static_ts", "events", "grade", "listing", "risk", "src", "via", "rx",
                  # working state, not persisted
-                 "n", "interval", "a_lat", "a_lon", "a_ts", "slow_ts", "jump", "buf", "pt", "zones", "dirty")
+                 "n", "interval", "a_lat", "a_lon", "a_ts", "slow_ts", "stop", "seen", "lost", "jump", "buf", "pt", "zones", "dirty")
 
     PERSIST = ("mmsi", "name", "imo", "callsign", "type", "length", "beam", "draught", "dest", "eta", "klass",
                "lat", "lon", "sog", "cog", "hdg", "nav", "ts", "first_seen", "static_ts")
@@ -95,8 +95,8 @@ class Vessel:
     def __init__(self, mmsi: int):
         self.mmsi = mmsi
         for k in ("name", "callsign", "dest", "eta"): setattr(self, k, "")
-        for k in ("imo", "type", "length", "beam", "draught", "ts", "first_seen", "static_ts", "risk", "n", "a_ts", "slow_ts", "rx"): setattr(self, k, 0)
+        for k in ("imo", "type", "length", "beam", "draught", "ts", "first_seen", "static_ts", "risk", "n", "a_ts", "slow_ts", "stop", "seen", "lost", "rx"): setattr(self, k, 0)
         self.klass = "A"
-        for k in ("lat", "lon", "sog", "cog", "hdg", "nav", "events", "listing", "a_lat", "a_lon", "jump", "buf", "pt", "zones", "src", "via"): setattr(self, k, None)
+        for k in ("lat", "lon", "sog", "cog", "hdg", "nav", "events", "grade", "listing", "a_lat", "a_lon", "jump", "buf", "pt", "zones", "src", "via"): setattr(self, k, None)
         self.interval = 0.0
         self.dirty = False

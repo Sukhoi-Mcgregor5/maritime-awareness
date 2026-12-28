@@ -1,3 +1,5 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vessel report</title><link rel="icon" href="/static/icon.svg"><link rel="stylesheet" href="/static/report.css"></head>
-<body><button id="print">Print or save as PDF</button><main id="r">Loading report</main><script src="/static/report.js" type="module"></script></body></html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vessel report</title><link rel="icon" href="/static/icon.svg"><link rel="stylesheet" href="/static/vendor/maplibre-gl.css"><link rel="stylesheet" href="/static/report.css"></head>
+<body><form id="bar" hidden><label>Handling line<select id="mark"><option value="">None</option><option>Internal use only</option><option>Limited distribution</option><option>Confidential</option><option value="own">Your own text</option></select></label><label id="own" hidden>Text<input id="text" maxlength="60" autocomplete="off"></label>
+<label>Paper<select id="paper"><option value="A4">A4</option><option value="letter">US Letter</option></select></label><button id="print" type="submit">Print or save as PDF</button></form>
+<main id="r"><p role="status">Loading report</p></main><script src="/static/vendor/maplibre-gl.js" defer></script><script src="/static/report.js" type="module"></script></body></html>

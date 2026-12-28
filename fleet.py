@@ -9,7 +9,7 @@ import logging
 import struct
 import time
 from bisect import bisect
-from collections import Counter
+from functools import lru_cache
 
 from config import settings
 from database import db
@@ -65,25 +65,32 @@ class Fleet:
         self.set_listings(db.read("SELECT * FROM listings"))
         log.info("loaded %d vessels, %d listings", len(self.v), len(self.listings))
 
-    def load_events(self):
-        q = "SELECT mmsi m,type,max(ts) t FROM alerts WHERE ts>? AND coalesce(disposition,'')!='false_positive' GROUP BY 1,2"
-        since = (int(time.time()) - 30 * 86400,)
-        for v in self.v.values(): v.events = None
-        for r in db.read(q, since) + db.read(q.replace("mmsi m", "mmsi2 m").replace("WHERE", "WHERE mmsi2 IS NOT NULL AND"), since):
-            if v := self.v.get(r["m"]): v.events = (v.events or {}) | {r["type"]: r["t"]}
+    def load_events(self): self.set_events(self.read_events())
+
+    def read_events(self, mmsi=None):
+        """Alerts of the last 30 days that still count: [(mmsi, type, newest, highest severity)]"""
+        q = f"SELECT {{0}} m,type,max(ts) t,max(severity) s FROM alerts WHERE {{0}} IS NOT NULL AND ts>? AND coalesce(disposition,'') NOT IN ({','.join('?' * len(risk.SETTLED))})" + (" AND {0}=?" if mmsi else "") + " GROUP BY 1,2"
+        a = (int(time.time()) - 30 * 86400, *risk.SETTLED) + ((mmsi,) if mmsi else ())
+        return db.read(q.format("mmsi"), a) + db.read(q.format("mmsi2"), a)
+
+    def set_events(self, rows):
+        found = {}
+        for r in rows:
+            e, g = found.setdefault(r["m"], ({}, {}))
+            e[r["type"]], g[r["type"]] = max(r["t"], e.get(r["type"], 0)), max(r["s"] or 1, g.get(r["type"], 0))
+        for v in list(self.v.values()): v.events, v.grade = found.get(v.mmsi, (None, None))
 
     def set_listings(self, rows):
-        self.listings = {r["id"]: r for r in rows}
-        self.l_imo = {r["imo"]: r["id"] for r in rows if r["imo"]}
-        self.l_mmsi = {r["mmsi"]: r["id"] for r in rows if r["mmsi"]}
-        for v in self.v.values(): self.rescore(v)
+        by_id = {r["id"]: r for r in rows}
+        self.listings = self.listings | by_id             # threads may be reading: never let an index point at a missing row
+        self.l_imo, self.l_mmsi = {r["imo"]: r["id"] for r in rows if r["imo"]}, {r["mmsi"]: r["id"] for r in rows if r["mmsi"]}
+        self.listings = by_id
+        for v in list(self.v.values()): self.rescore(v)
 
     def match(self, v):
         """Listing for a vessel. IMO is firm; MMSI is firm only if the name agrees (MMSIs get reassigned)."""
-        if v.imo and v.imo in self.l_imo:
-            return self.listings[self.l_imo[v.imo]] | {"match": "imo"}
-        if v.mmsi in self.l_mmsi:
-            r = self.listings[self.l_mmsi[v.mmsi]]
+        if v.imo and (r := self.listings.get(self.l_imo.get(v.imo))): return r | {"match": "imo"}
+        if r := self.listings.get(self.l_mmsi.get(v.mmsi)):
             if v.imo and r["imo"] and v.imo != r["imo"] and valid_imo(v.imo):
                 return None          # same MMSI, provably a different hull
             n = norm(v.name)
@@ -141,14 +148,14 @@ class Fleet:
         first = not v.static_ts
         v.static_ts = max(now, v.static_ts)
         if v.imo != old_imo or v.name != old_name or first: self.rescore(v)
+        if self.engine: self.engine.on_static(v, old_imo, old_name, now)          # before the index forgets who sent this IMO number last
         if v.imo: self.by_imo[v.imo] = v.mmsi
-        if self.engine: self.engine.on_static(v, old_imo, old_name, now)
 
     def _position(self, v, r, now):
         if not v.name and r["name"]:
             v.name = r["name"]
             if v.mmsi in self.l_mmsi: self.rescore(v)
-        prev_ts = v.ts
+        prev_ts, prev = v.ts, (v.lat, v.lon, v.sog) if v.lat is not None else None
         if self.engine and not self.engine.accept(v, r, now):
             return
         v.lat, v.lon, v.sog, v.cog, v.hdg, v.ts = r["lat"], r["lon"], r["sog"], r["cog"], r["hdg"], now
@@ -157,7 +164,7 @@ class Fleet:
         v.n += 1
         if prev_ts and now > prev_ts: v.interval += 0.2 * (min(3600, now - prev_ts) - v.interval)
         self._track(v, now)
-        if self.engine: self.engine.on_position(v, prev_ts, now)
+        if self.engine: self.engine.on_position(v, prev_ts, now, prev)
 
     def _track(self, v, now):
         """Keep the shape of a track, not every message."""
@@ -191,7 +198,13 @@ class Fleet:
 
     async def save(self):
         rows, chunks = self._drain()
-        await asyncio.to_thread(self._store, rows, chunks)
+        try: await asyncio.to_thread(self._store, rows, chunks)
+        except Exception:                          # disk full or locked: put it back and try again next time
+            for b, m, d in reversed(chunks):
+                if v := self.v.get(m): v.buf = bytearray(d) + (v.buf or b"")
+            for r in rows:
+                if v := self.v.get(r[0]): v.dirty = True
+            raise
         return len(rows), len(chunks)
 
     def save_now(self):
@@ -202,11 +215,14 @@ class Fleet:
         for m in [m for m, v in self.v.items() if v.ts < cut and v.static_ts < cut and not v.dirty and not v.buf]:
             v = self.v.pop(m)
             if self.by_imo.get(v.imo) == m: del self.by_imo[v.imo]
+        if len(self.by_imo) > 2 * len(self.v): self.by_imo = {v.imo: m for m, v in self.v.items() if v.imo}        # numbers no longer sent
 
     async def purge(self):
         now = int(time.time())
         await db.awrite("DELETE FROM tracks WHERE bucket<?", ((now - settings.track_days * 86400) // BUCKET,))
         await db.awrite("DELETE FROM alerts WHERE status='closed' AND ts<?", (now - settings.alert_days * 86400,))
+        await db.awrite("DELETE FROM notes WHERE alert_id IS NOT NULL AND alert_id NOT IN (SELECT id FROM alerts)")
+        await db.awrite("DELETE FROM identity WHERE ts<?", (now - 365 * 86400,))
         await db.awrite("DELETE FROM vessels WHERE ts<?", (now - 180 * 86400,))
         await db.awrite("DELETE FROM sessions WHERE expires<?", (now,))
         await db.awrite("DELETE FROM access WHERE ts<?", (now - 180 * 86400,))
@@ -215,8 +231,9 @@ class Fleet:
 
     # ---------------------------------------------------------------- queries
     def live(self, now=None):
+        """Ships heard recently. A list from one atomic copy, so threads can walk it while messages arrive."""
         cut = (now or time.time()) - settings.live_hours * 3600
-        return (v for v in self.v.values() if v.lat is not None and v.ts > cut)
+        return [v for v in list(self.v.values()) if v.lat is not None and v.ts > cut]
 
     def snapshot(self, box, since=0):
         now = int(time.time())
@@ -232,6 +249,7 @@ class Fleet:
         return bytes(out)
 
     def track(self, mmsi, t0, t1):
+        t0 = max(t0, time.time() - (settings.track_days + 1) * 86400)            # nothing older is kept, so do not look for it
         rows = db.read("SELECT data FROM tracks WHERE mmsi=? AND bucket IN (WITH RECURSIVE b(x) AS (VALUES(?) UNION ALL SELECT x+1 FROM b WHERE x<?) SELECT x FROM b) ORDER BY bucket",
                        (mmsi, int(t0) // BUCKET, int(t1) // BUCKET))
         v = self.v.get(mmsi)
@@ -241,7 +259,7 @@ class Fleet:
     def full_track(self, mmsi, t0, t1):
         """Our own positions, extended with the network's archive where we have none."""
         own = self.track(mmsi, t0, t1)
-        if own and own[0][0] < t0 + 3600 and own[-1][0] > t1 - 7200: return own
+        if not settings.lookups or own and own[0][0] < t0 + 3600 and own[-1][0] > t1 - 7200: return own
         try: far = openwaters.track(mmsi, t0, t1)
         except Exception as e:
             log.info("track lookup failed: %s", e)
@@ -251,20 +269,33 @@ class Fleet:
         return sorted(own + [p for p in far if not near(p[0])])
 
     def regions(self):
-        now, out = time.time(), {}
-        recent = [v for v in self.live() if now - v.ts < 3600]
-        for name, box in AREAS.items():
-            hit = [v for v in recent if in_box(v.lat, v.lon, box)]
-            out[name] = {"total": len(hit), "cargo": sum(v.type == 1 for v in hit), "tanker": sum(v.type == 2 for v in hit),
-                         "listed": sum(v.risk >= 50 for v in hit), "slow": sum((v.sog or 0) < 1 for v in hit), "box": box}
+        """Traffic of the last hour in every named area."""
+        now, out = time.time(), {k: {"total": 0, "cargo": 0, "tanker": 0, "listed": 0, "slow": 0, "box": b} for k, b in AREAS.items()}
+        for v in self.live(now):
+            if now - v.ts >= 3600: continue
+            for k in area_cells().get((int(v.lat // 1), int(v.lon // 1)), ()):
+                if not in_box(v.lat, v.lon, AREAS[k]): continue
+                r = out[k]
+                r["total"] += 1; r["cargo"] += v.type == 1; r["tanker"] += v.type == 2; r["listed"] += v.risk >= 50; r["slow"] += (v.sog or 0) < 1
         return out
 
     async def record_stats(self):
-        hour = int(time.time()) // 3600 * 3600
-        c = Counter({k: r["total"] for k, r in self.regions().items()})
-        c["world"] = sum(1 for v in self.live() if time.time() - v.ts < 3600)
+        hour, now = int(time.time()) // 3600 * 3600, time.time()
+        c = {k: r["total"] for k, r in (await asyncio.to_thread(self.regions)).items()}
+        near = [v for v in self.live(now) if now - v.ts < 3600]
+        c["world"], c["high_risk"] = len(near), sum(v.risk >= 50 for v in near)
         await db.awrite("INSERT INTO stats VALUES(?,?,?) ON CONFLICT(key,ts) DO UPDATE SET n=max(n,excluded.n)",
                         [(hour, k, n) for k, n in c.items()], many=True)
+
+
+@lru_cache(1)
+def area_cells():
+    """One-degree cell -> named areas touching it, so that a ship is compared with one or two boxes instead of all."""
+    out = {}
+    for k, (s, w, n, e) in AREAS.items():
+        for la in range(int(s // 1), int(n // 1) + 1):
+            for lo in range(int(w // 1), int(e // 1) + 1): out.setdefault((la, lo), []).append(k)
+    return out
 
 
 fleet = Fleet()
