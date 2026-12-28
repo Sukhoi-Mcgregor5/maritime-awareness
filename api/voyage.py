@@ -3,9 +3,10 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from api.auth import current
+from api.reply import Route
 from detection import voyage
 
-router = APIRouter(prefix="/voyage", tags=["voyage"], dependencies=[Depends(current)])
+router = APIRouter(route_class=Route, prefix="/voyage", tags=["voyage"], dependencies=[Depends(current)])
 
 
 @router.get("/arrivals")

@@ -43,7 +43,7 @@ def detections(hours: int = 72):
 @router.get("/space/{mmsi}")
 def ship_passes(mmsi: int, days: int = 14):
     """Recent satellite passes that covered the ship, and what earlier checks concluded."""
-    days, error, found = max(1, min(days, 14)), None, {"passes": [], "unknown": 0}
+    days, error, found = max(1, min(days, 14)), None, {"passes": [], "unknown": 0, "remark": ""}
     if not settings.lookups: error = "Satellite lookups are switched off on this server"
     else:
         try: found = space.passes(mmsi, days)
@@ -56,14 +56,19 @@ class Check(BaseModel):
 
 
 def _pick(mmsi, scene):
-    """(pass, stored answer) for the named pass, or for the most recent one worth looking at."""
-    found = space.passes(mmsi)["passes"]
-    if scene: p = next((p for p in found if p["scene"] == scene), None)
-    else: p = next((p for p in found if p["usable"] and not p["edge"] and (p["cloud"] or 0) < 70), None)
-    if not p: raise HTTPException(404, "No recent satellite pass covered this ship at a time when we knew where it was")
-    old = next((r for r in space.evidence(mmsi) if r["scene"] == p["scene"] and not r["auto"]), None)
+    """(pass, stored answer) for the named pass, or for the most recent one worth looking at. Asks the wider network only when our own reports are not enough."""
+    def choose(found):
+        if scene: return next((p for p in found["passes"] if p["scene"] == scene), None)
+        return next((p for p in found["passes"] if p["usable"] and not p["edge"] and (p["cloud"] or 0) < 70), None)
+    found = space.passes(mmsi)
+    p = choose(found)
+    if not p or p["err_m"] > 350:
+        found = space.passes(mmsi, archive=True)
+        p = choose(found) or p
+    if not p: raise HTTPException(404, " ".join(filter(None, ("No recent satellite pass covered this ship at a time when we knew where it was.", found["remark"]))))
     made = db.read("SELECT made FROM space_checks WHERE mmsi=? AND scene=?", (mmsi, p["scene"]))
-    return p, old if made and time.time() - made[0]["made"] < 600 else None
+    old = next((r for r in space.evidence(mmsi) if r["scene"] == p["scene"] and not r["auto"]), None) if made and time.time() - made[0]["made"] < 600 else None
+    return p, old
 
 
 @router.post("/space/{mmsi}/check")
@@ -78,7 +83,7 @@ async def check(mmsi: int, body: Check | None = None, u: dict = Depends(need("an
         async with _one:
             p, old = await asyncio.to_thread(_pick, mmsi, body.scene if body else None)
             if old: return old
-            v = await asyncio.to_thread(lambda: space.check(mmsi, imagery.scene(p["collection"], p["scene"])))
+            v = await asyncio.to_thread(lambda: space.check(mmsi, imagery.scene(p["collection"], p["scene"]), space.positions(mmsi)))
     except imagery.Unavailable as e: raise HTTPException(503, str(e)) from None
     if fleet.engine: space.raise_absent(mmsi, v)
     await asyncio.to_thread(audit, u["name"], "satellite_check", f"{mmsi} {p['scene']} {v['result']}")

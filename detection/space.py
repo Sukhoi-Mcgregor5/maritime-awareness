@@ -11,7 +11,7 @@ import numpy as np
 from config import settings
 from database import db
 from fleet import BUCKET, fleet, unpack
-from ingestion import imagery
+from ingestion import imagery, openwaters
 from ontology.geo import dead_reckon, in_box, in_polygon, nm, shore_nm
 from ontology.models import AREAS
 from ontology.sensors import CLOUD, GHOST_M, M, OPTICAL, RADAR, along, edge, heading, metres, offset, shift
@@ -261,8 +261,18 @@ def ship(mmsi) -> dict:
     return {"name": r[0]["name"] or "", "length": r[0]["length"] or 0, "beam": r[0]["beam"] or 0} if r else {"name": "", "length": 0, "beam": 0}
 
 
-def track(mmsi, t0, t1):
-    return fleet.full_track(mmsi, t0, t1) if settings.lookups else fleet.track(mmsi, t0, t1)
+def track(mmsi, t0, t1, archive=False) -> tuple[list, str]:
+    """(positions, remark). Our own reports; the network's archive is asked only for a check that somebody started, because its limits are per address."""
+    if archive and settings.lookups:
+        try:
+            openwaters.track(mmsi, t0, t1)             # remembered for five minutes, so full_track does not ask again
+            return fleet.full_track(mmsi, t0, t1), ""
+        except openwaters.Busy: remark = "The wider ship network has reached its request limit, so only our own reports were used."
+        except Exception as e:
+            log.info("archive lookup failed: %s", type(e).__name__)
+            remark = "The wider ship network did not answer, so only our own reports were used."
+        return fleet.track(mmsi, t0, t1), remark
+    return fleet.track(mmsi, t0, t1), ""
 
 
 def fits(o, reported, scene=None) -> bool:
@@ -393,10 +403,10 @@ def _not_land(band, ok, px, land):
     return ~(_box(big.astype(np.float32), int(200 / px)) > .45)
 
 
-def check(mmsi: int, scene: dict) -> dict:
-    """Look for a ship in one pass and remember the answer."""
+def check(mmsi: int, scene: dict, pts=None) -> dict:
+    """Look for a ship in one pass and remember the answer. Uses our own reports unless given others."""
     t = scene["ts"] = imagery.tile_time(scene) if scene["sensor"] == "optical" else scene["ts"]
-    pts = track(mmsi, t - 43200, t + 43200)
+    pts = [q for q in pts if abs(q[0] - t) < 43200] if pts is not None else track(mmsi, t - 43200, t + 43200)[0]
     p = interpolate(pts, t)
     if p is None or p["err"] > 6000:
         v = {"result": "unclear", "distance_m": None, "length_m": None, "lat": None, "lon": None, "extra": {}, "note": "We did not hear the ship close enough to the time of this pass to know where to look."}
@@ -418,12 +428,12 @@ def raise_absent(mmsi, v):
 _passes: dict[int, tuple] = {}
 
 
-def passes(mmsi: int, days: int = 14) -> dict:
-    """Recent pictures that covered the ship where it was at that moment: {"passes": [...], "unknown": how many we had to leave out}"""
+def passes(mmsi: int, days: int = 14, archive=False) -> dict:
+    """Recent pictures that covered the ship where it was at that moment: {"passes": [...], "unknown": how many we had to leave out, "remark"}"""
     now = time.time()
-    if (c := _passes.get(mmsi)) and now - c[0] < 600 and c[1] == days: return c[2]
+    if (c := _passes.get(mmsi)) and now - c[0] < 600 and c[1] == days and (c[3] or not archive): return c[2]
     t0 = now - days * 86400
-    pts = track(mmsi, t0 - 7200, now)
+    pts, remark = track(mmsi, t0 - 7200, now, archive)
     found, windows = {}, []
     for k in range(-(-days // 2)):
         a, b = t0 + k * 2 * 86400, t0 + (k + 1) * 2 * 86400
@@ -445,10 +455,13 @@ def passes(mmsi: int, days: int = 14) -> dict:
         rows.append({"scene": s["id"], "collection": s["collection"], "sensor": s["sensor"], "ts": s["ts"], "platform": s["platform"], "cloud": s["cloud"], "bands": s.get("bands"), "lat": round(x["lat"], 5), "lon": round(x["lon"], 5),
                      "ais": [round(p["lat"], 5), round(p["lon"], 5)], "err_m": p["err"], "tol_m": x["tol"], "shift_m": x["shift"], "sog": p["sog"], "cog": None if p["cog"] is None else round(p["cog"]),
                      "usable": p["err"] <= 6000, "edge": s["sensor"] == "radar" and edge(s, x["lat"], x["lon"]) < 8000, "why": _known(p)})
-    out = {"passes": rows[:40], "unknown": unknown}
-    if len(_passes) > 60: _passes.clear()
-    _passes[mmsi] = (now, days, out)
+    out = {"passes": rows[:40], "unknown": unknown, "remark": remark}
+    if len(_passes) >= 12: _passes.clear()
+    _passes[mmsi] = (now, days, out, archive, pts)
     return out
+
+
+def positions(mmsi): return _passes[mmsi][4] if mmsi in _passes else None
 
 
 def _settle(s):

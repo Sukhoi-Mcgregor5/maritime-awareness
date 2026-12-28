@@ -9,15 +9,17 @@ import html
 import json
 import re
 import time
-import zlib
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from xml.parsers import expat
 
 import httpx
 
-UA = {"User-Agent": "maritime-awareness/2.0", "Accept-Encoding": "gzip"}
+from ingestion import fetch as web
+
+UA = {"User-Agent": "maritime-awareness/2.0"}
 MAX = 4 << 20            # decoded bytes; the largest real answer is about 0.5 MB
+LONG = 20000             # characters of one text that are looked at: some patterns below take time in the square of the length
 FEEDS = {"gCaptain": "https://gcaptain.com/feed/", "Splash247": "https://splash247.com/feed/", "The Maritime Executive": "https://maritime-executive.com/articles.rss",
          "Hellenic Shipping News": "https://www.hellenicshippingnews.com/feed/", "Seatrade Maritime": "https://www.seatrade-maritime.com/rss.xml",
          "MarineLink": "https://www.marinelink.com/news/rss?take=30", "UK MAIB": "https://www.gov.uk/maib-reports.atom"}
@@ -37,27 +39,17 @@ def get(url: str, state: dict) -> bytes | None:
     h = dict(UA)
     if state.get("etag"): h["If-None-Match"] = state["etag"]
     if state.get("modified"): h["If-Modified-Since"] = state["modified"]
-    with httpx.stream("GET", url, headers=h, timeout=30, follow_redirects=False) as r:
-        if r.status_code == 304: return None
-        if r.status_code != 200: raise RuntimeError({403: "refused our request", 429: "asked us to slow down", 503: "is unavailable"}.get(r.status_code, f"answered {r.status_code}"))
-        raw, enc, end = bytearray(), r.headers.get("content-encoding", "identity"), time.time() + 60
-        for c in r.iter_raw():
-            raw += c
-            if len(raw) > MAX or time.time() > end: raise RuntimeError("sent too much data")
-        tags = {"etag": r.headers.get("etag", "")[:200], "modified": r.headers.get("last-modified", "")[:80]}
-    if enc == "gzip":
-        d = zlib.decompressobj(31)
-        raw = d.decompress(bytes(raw), MAX)
-        if d.unconsumed_tail: raise RuntimeError("sent too much data")
-    elif enc != "identity": raise RuntimeError(f"used an unknown encoding ({enc[:20]})")
-    state.update(tags)
-    return bytes(raw)
+    r = web.get(url, limit=MAX, headers=h, timeout=30, follow_redirects=False)
+    if r.status_code == 304: return None
+    if r.status_code != 200: raise RuntimeError({403: "refused our request", 429: "asked us to slow down", 503: "is unavailable"}.get(r.status_code, f"answered {r.status_code}"))
+    state.update(etag=r.headers.get("etag", "")[:200], modified=r.headers.get("last-modified", "")[:80])
+    return r.content
 
 
 def clean(s: str) -> str:
     """Plain text on one line from feed HTML."""
-    s = re.sub(r"(?is)<(script|style|figure)\b.*?</\1>", " ", html.unescape(s or ""))
-    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", s)).replace("\ufeff", "").split())
+    s = re.sub(r"(?is)<(script|style|figure)\b.*?(?:</\1>|\Z)", " ", html.unescape((s or "")[:LONG]))
+    return " ".join(html.unescape(re.sub(r"<[^<>]*>", " ", s)).replace("\ufeff", "").split())
 
 
 def link(u: str) -> str:
@@ -147,7 +139,7 @@ def parse_niord(data):
             where = [x for x in title.rstrip(".").split(". ") if x][1:-1]
             rows.append({"ts": int(m["publishDateFrom"] / 1000), "place": where[-1][:60] if where else None, "title": title[:300], "url": f"https://niord.dma.dk/#/message/{re.sub(r'[^0-9a-f-]', '', m['id'])}", "text": text[:1500],
                          "source": "Danish Maritime Authority", "official": 1, "kind_hint": "navigation"} | _centre(pts))
-        except (KeyError, TypeError, IndexError): continue
+        except (KeyError, TypeError, IndexError, AttributeError, ValueError, OverflowError): continue
     return [r for r in rows if r["title"]]
 
 
@@ -203,7 +195,7 @@ def parse_gdelt(data):
     rows = []
     for a in (json.loads(data) or {}).get("articles") or []:
         try:
-            t, u = re.split(r" [|–] (?=[^|–]*$)", clean(re.sub(r"\s+([,.:;!?%’'])", r"\1", a["title"])))[0], link(a["url"])
+            t, u = re.split(r" [|–] (?=[^|–]*$)", re.sub(r" ([,.:;!?%’'])", r"\1", clean(a["title"][:1000])))[0], link(a["url"])
             if a.get("language") == "English" and t and u: rows.append({"ts": calendar.timegm(time.strptime(a["seendate"], "%Y%m%dT%H%M%SZ")), "title": t[:300], "url": u, "text": "", "source": clean(a.get("domain", ""))[:60] or "GDELT", "loose": 1})
         except (KeyError, TypeError, ValueError): continue
     return rows
@@ -219,6 +211,6 @@ def fetch(source: str, state: dict) -> list[dict] | None:
     except httpx.HTTPError as e: raise RuntimeError(f"could not be reached ({type(e).__name__})") from None
     if data is None: return None
     try: return PARSERS[source](data) if source in PARSERS else parse_feed(data, source)
-    except (ValueError, expat.ExpatError, zlib.error, AttributeError, TypeError) as e:
+    except (ValueError, expat.ExpatError, AttributeError, TypeError, RecursionError, OverflowError) as e:
         state.clear()
         raise RuntimeError(f"sent something unreadable ({type(e).__name__})") from None

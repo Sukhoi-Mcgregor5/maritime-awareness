@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, Field
 
 from api.auth import current, need
+from api.reply import Route
 from config import settings
 from database import audit, db
 from fleet import BUCKET, fleet, norm, unpack
@@ -22,7 +23,7 @@ from ingestion import openwaters
 from ontology.models import ALERT_TYPES, AREAS, NAV, TYPES, Vessel, flag_of, valid_imo, vessel_type
 
 log = logging.getLogger("api")
-router = APIRouter(dependencies=[Depends(current)])
+router = APIRouter(route_class=Route, dependencies=[Depends(current)])
 Mmsi = Annotated[int, Path(ge=1, le=999_999_999)]
 RowId = Annotated[int, Path(ge=1, le=2**53)]
 Lat, Lon = Annotated[float, Query(ge=-90, le=90, allow_inf_nan=False)], Annotated[float, Query(ge=-540, le=540, allow_inf_nan=False)]
@@ -37,7 +38,7 @@ def cached(seconds):
 
         def call():
             with lock:
-                if box[1] is None or time.time() - box[0] >= seconds: box[:] = time.time(), fn()
+                if box[1] is None or time.monotonic() - box[0] >= seconds: box[:] = time.monotonic(), fn()
                 return box[1]
         call.clear = lambda: box.__setitem__(1, None)
         return call
@@ -175,16 +176,17 @@ def _cell(x):
 
 
 def _csv(rows, name):
-    f = io.StringIO()
-    if rows:
-        w = csv.DictWriter(f, rows[0].keys()); w.writeheader()
-        w.writerows({k: _cell(x) for k, x in r.items()} for r in rows)
+    """Rows are taken one at a time, so a generator keeps twenty thousand of them out of memory."""
+    f, w = io.StringIO(), None
+    for r in rows:
+        if w is None: w = csv.writer(f); w.writerow(r)
+        w.writerow([_cell(x) for x in r.values()])
     return Response(f.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.get("/vessels.csv")
 def vessels_csv(p: dict = Depends(_params)):
-    return _csv([brief(v) for v in select(**p)[:20000]], "vessels.csv")
+    return _csv((brief(v) for v in select(**p)[:20000]), "vessels.csv")
 
 
 def dossier(mmsi: int) -> dict:
@@ -192,10 +194,10 @@ def dossier(mmsi: int) -> dict:
     far = remote(openwaters.lookup, mmsi)
     m, factors = fleet.rescore(v)
     d = brief(v) | {"first_seen": min(x for x in (v.first_seen, far and far["first_seen"], int(time.time())) if x), "built": far and far["built"], "source": v.via, "analysed": mmsi in fleet.v, "imo_valid": valid_imo(v.imo) if v.imo else None, "factors": factors,
-                    "listing": m and {k: m[k] for k in ("name", "risk", "datasets", "flag", "url", "match", "imo", "mmsi")},
+                    "listing": m and {k: m[k] for k in ("name", "aliases", "risk", "datasets", "flag", "url", "match", "imo", "mmsi", "records")},
                     "alerts": [_alert(a) for a in db.read("SELECT * FROM alerts WHERE mmsi=? OR mmsi2=? ORDER BY ts DESC LIMIT 25", (mmsi, mmsi))],
                     "identity": db.read("SELECT ts,field,old,new FROM identity WHERE mmsi=? ORDER BY ts DESC LIMIT 25", (mmsi,)),
-                    "notes": db.read("SELECT id,ts,user,body FROM notes WHERE mmsi=? ORDER BY ts DESC", (mmsi,))}
+                    "notes": db.read("SELECT id,ts,user,body FROM notes WHERE mmsi=? ORDER BY ts DESC LIMIT 100", (mmsi,))}
     if v.lat is not None: d |= {"shore_nm": shore_nm(v.lat, v.lon), "port": nearest_port(v.lat, v.lon)}
     return d
 
@@ -271,7 +273,7 @@ def alerts_query(status="open", type="", min_severity=0, q="", since=0, limit=10
     c, a = ["severity>=?", "ts>=?"], [min_severity, since]
     if status: c.append("status=?"); a.append(status)
     if type: c.append("type=?"); a.append(type)
-    if q: c.append("(name LIKE ? OR mmsi LIKE ? OR title LIKE ?)"); a += [f"%{q}%"] * 3
+    if q: c.append("(instr(upper(name),upper(?)) OR instr(mmsi,?) OR instr(upper(title),upper(?)))"); a += [q] * 3
     where = " AND ".join(c)
     return {"total": db.read(f"SELECT count(*) n FROM alerts WHERE {where}", a)[0]["n"],
             "items": [_alert(x) for x in db.read(f"SELECT * FROM alerts WHERE {where} ORDER BY ts DESC LIMIT ? OFFSET ?", (*a, limit, offset))]}
@@ -286,7 +288,7 @@ def alerts(status: Literal["", "open", "ack", "closed"] = "open", type: str = ""
 @router.get("/alerts.csv")
 def alerts_csv(status: str = "", type: str = ""):
     rows = alerts_query(status, type, limit=10000)["items"]
-    return _csv([r | {"details": json.dumps(r["details"])} for r in rows], "alerts.csv")
+    return _csv((r | {"details": json.dumps(r["details"])} for r in rows), "alerts.csv")
 
 
 @router.get("/alerts/{i}")

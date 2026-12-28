@@ -6,10 +6,11 @@ import logging
 from fastapi import APIRouter, Depends
 
 from api.auth import current
+from api.reply import Route
 from detection import assess as logic
 
 log = logging.getLogger("assess")
-router = APIRouter(prefix="/assess", tags=["assess"], dependencies=[Depends(current)])
+router = APIRouter(route_class=Route, prefix="/assess", tags=["assess"], dependencies=[Depends(current)])
 
 
 @router.get("/board")

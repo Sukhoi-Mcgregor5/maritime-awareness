@@ -12,6 +12,8 @@ from urllib.parse import quote, unquote
 
 import httpx
 
+from ingestion import fetch
+
 URL = "https://data.opensanctions.org/datasets/latest/{}/entities.ftm.json"
 AGENT = {"User-Agent": "maritime-awareness/2.0"}
 LINKED = ("ua_war_sanctions", "us_ofac_sdn", "gb_fcdo_sanctions", "kp_rusi_reports", "tokyo_mou_detention", "black_sea_mou_detention", "paris_mou_banned", "un_1718_vessels")
@@ -24,13 +26,12 @@ _WANT = {x.encode() for x in (*_PARTY, *_ENDS, "Sanction")}
 
 def lines(dataset: str):
     """Yields the publisher's date for the file, then each line, never holding more than one chunk."""
-    with httpx.stream("GET", URL.format(dataset), headers=AGENT, timeout=httpx.Timeout(60, connect=20), follow_redirects=True) as r:
+    with httpx.stream("GET", URL.format(dataset), headers=AGENT | {"Accept-Encoding": "gzip"}, timeout=httpx.Timeout(60, connect=20), follow_redirects=True) as r:
         r.raise_for_status()
         yield r.headers.get("last-modified", "").encode()
-        rest, total = b"", 0
-        for chunk in r.iter_bytes(1 << 16):
-            total += len(chunk)
-            if total > 400e6 or len(rest) > 8e6: raise ValueError(f"{dataset}: unexpectedly large")
+        rest = b""
+        for chunk in fetch.pieces(r, 400 << 20, 3 * 3600):
+            if len(rest) > 8e6: raise ValueError(f"{dataset}: unexpectedly large")
             *full, rest = (rest + chunk).split(b"\n")
             yield from full
         if rest: yield rest
@@ -38,7 +39,7 @@ def lines(dataset: str):
 
 def _num(xs, digits):
     for x in xs or ():
-        x = "".join(c for c in x if c.isdigit())
+        x = "".join(c for c in x if c in "0123456789")
         if len(x) == digits: return int(x)
     return 0
 
@@ -113,10 +114,10 @@ def wikidata(imo: int, contact: str) -> dict:
         _next["t"] = time.monotonic() + 1.5
         q = (f'SELECT ?s ?p ?v ?vLabel ?start ?end ?rank WHERE {{ ?s wdt:P458 "{int(imo)}". OPTIONAL {{ VALUES (?p ?ps) {{ {" ".join(f"(p:{k} ps:{k})" for k in _PROPS)} }} '
              '?s ?p ?st. ?st ?ps ?v; wikibase:rank ?rank. OPTIONAL { ?st pq:P580 ?start } OPTIONAL { ?st pq:P582 ?end } } SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". } } ORDER BY ?s LIMIT 100')
-        r = httpx.get(WIKI, params={"query": q}, headers={"User-Agent": f"maritime-awareness/2.0 ({contact})", "Accept": "application/sparql-results+json"}, timeout=12)
+        r = fetch.get(WIKI, limit=1 << 20, seconds=20, params={"query": q}, headers={"User-Agent": f"maritime-awareness/2.0 ({contact})", "Accept": "application/sparql-results+json"}, timeout=12)
         if r.status_code in (403, 429, 503):
             after = r.headers.get("retry-after", "")
-            _next["t"] = time.monotonic() + (min(3600, int(after)) if after.isdigit() else 600)
+            _next["t"] = time.monotonic() + (min(3600, int(after)) if after.isdecimal() else 600)
             raise Busy("Wikidata refused the request for now")
         r.raise_for_status()
         return parse_wiki(r.json())

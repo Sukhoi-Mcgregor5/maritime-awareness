@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 
 import webhooks
 from api.auth import current, need
+from api.reply import Route
 from config import settings
 from database import audit, db
 from detection import signals
@@ -16,7 +17,7 @@ from fleet import fleet
 from ontology.models import ALERT_TYPES
 
 log = logging.getLogger("signals")
-router = APIRouter(tags=["signals"], dependencies=[Depends(current)])
+router = APIRouter(route_class=Route, tags=["signals"], dependencies=[Depends(current)])
 admin = need("admin")
 
 

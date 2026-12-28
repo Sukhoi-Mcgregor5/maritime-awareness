@@ -45,14 +45,19 @@ CREATE INDEX IF NOT EXISTS webhook_log_hook ON webhook_log(hook,id);
 
 
 # ---------------------------------------------------------------- secrets
+_keys = threading.Lock()
+
+
 def _key() -> bytes:
+    """Never less than whole: a file cut short by a full disk or a crash would make every signature guessable."""
     p = Path(settings.db_path).parent / "webhook.key"
-    try: return p.read_bytes()
-    except FileNotFoundError:
-        try: fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError: return p.read_bytes()
-        with os.fdopen(fd, "wb") as f: f.write(secrets.token_bytes(32))
-        return p.read_bytes()
+    with _keys:
+        if p.exists() and len(k := p.read_bytes()) == 32: return k
+        tmp, k = p.with_suffix(".new"), secrets.token_bytes(32)
+        tmp.unlink(missing_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f: f.write(k); f.flush(); os.fsync(f.fileno())
+        tmp.replace(p)
+        return k
 
 
 def secret(hook: dict) -> str:

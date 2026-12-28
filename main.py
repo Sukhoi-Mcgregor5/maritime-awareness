@@ -3,7 +3,10 @@
 import asyncio
 import logging
 import os
+import re
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
-from api import analyst, assess, auth, data, links, signals, space, voyage
+from api import analyst, assess, auth, data, links, reply, signals, space, voyage
 from config import ROOT, settings
 from database import db
 from detection.engine import Engine
@@ -28,7 +31,11 @@ log = logging.getLogger("main")
 FEATURES = (links, space, voyage, signals, assess)      # each has a router and jobs()
 STATIC = ROOT / "frontend" / "static"
 egress = {"n": 0}
-MAX_BODY = 1 << 20
+MAX_BODY, SMALL, HELD = 1 << 20, 1 << 14, 8 << 20       # bytes: one request, one that always gets in, and all larger ones together
+# Two CPUs and 440 MB: requests that work hard run one at a time, those that wait for other services may take six of the sixteen threads.
+HEAVY = re.compile(r"/api/(?:replay|voyage/arrivals|.+\.csv)$")
+SLOW = re.compile(r"/api/(?:vessels/\d+(?:/track)?|space/\d+|assess/\d+|links/\d+|voyage/\d+|search|webhooks/\d+/test)$")
+EACH, WAIT = 40, 45                                     # open requests of one address, and seconds a request may queue
 
 
 async def every(seconds, fn, first=0, retry=None):
@@ -87,17 +94,17 @@ async def hazards():
 @asynccontextmanager
 async def lifespan(app):
     anyio.to_thread.current_default_thread_limiter().total_tokens = 16          # each worker thread holds a database connection
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(14, "job"))      # two CPUs would give 6: fewer than the long jobs that can overlap, so saving and alerts would wait for them
     if not db.read("SELECT 1 FROM users") and (pw := os.environ.get("ADMIN_PASSWORD")):
         db.write("INSERT INTO users VALUES('admin','admin',?,?)", (auth.hash_password(pw), int(time.time())))
     geoip.load()
     fleet.load()
     fleet.engine = Engine(fleet)
     fleet.engine.load()
-    jobs = [fleet.engine.run(), fleet.engine.writer(), every(600, save, 600), every(3600, housekeeping, 900), every(3600, listings, 2, retry=600),
-            every(1800, hazards, 5), every(900, fleet.record_stats, 240)]
+    jobs = [fleet.engine.run(), fleet.engine.writer(), every(600, save, 600), every(3600, housekeeping, 900), every(900, fleet.record_stats, 240)]
     if settings.live_feeds:
         follow = lambda: list(fleet.watch)[:10]
-        jobs += [every(86400, locations, 15, retry=3600), openwaters.stream(list(CHOKEPOINTS.values()), follow, *fleet.feed("Chokepoints"), fleet.watch_changed),
+        jobs += [every(3600, listings, 2, retry=600), every(1800, hazards, 5, retry=300), every(86400, locations, 15, retry=3600), openwaters.stream(list(CHOKEPOINTS.values()), follow, *fleet.feed("Chokepoints"), fleet.watch_changed),
                  openwaters.stream(list(HOTSPOTS.values()), list, *fleet.feed("Hotspots"), delay=20), digitraffic.poll(*fleet.feed("Finland")), every(1800, fleet.engine.recheck_gaps, 1200)]
     for m in FEATURES: jobs += m.jobs()
     tasks = [asyncio.create_task(j) for j in jobs]
@@ -118,9 +125,11 @@ for m in FEATURES: app.include_router(m.router, prefix="/api")
 
 
 @app.get("/healthz")
-def healthz():
+async def healthz():
+    """Asks for a restart only when one can help: feeds that claim to be up and yet deliver nothing. When the services themselves are
+    down, restarting every few minutes would lose working state and repeat the very requests they are refusing. Needs no worker thread."""
     stale = not fleet.last_msg or time.time() - fleet.last_msg > 1500
-    return JSONResponse({"ok": not stale}, 503 if stale and time.time() - fleet.started > 600 else 200)
+    return JSONResponse({"ok": not stale}, 503 if stale and fleet.connected and time.time() - fleet.started > 600 else 200)
 
 
 @app.get("/")
@@ -142,15 +151,19 @@ CSP = ("default-src 'self'; script-src 'self'; worker-src blob:; style-src 'self
 
 
 class Edge:
-    """Security headers, cache policy and an outbound byte count (the free tier has a monthly allowance)."""
+    """Security headers, cache policy, an outbound byte count (the free tier has a monthly allowance), and limits on what one visitor can occupy."""
 
-    def __init__(self, app): self.app = app
+    def __init__(self, app):
+        self.app, self.held, self.open = app, 0, Counter()
+        self.heavy, self.slow = asyncio.Semaphore(1), asyncio.Semaphore(6)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http": return await self.app(scope, receive, send)
-        path = scope["path"]
+        path, lane, mine = scope["path"], None, None
 
         async def out(m):
+            nonlocal lane
+            if lane: lane.release(); lane = None            # the work is done; a slow reader must not keep others waiting
             if m["type"] == "http.response.start":
                 h = m["headers"] = list(m.get("headers", []))
                 have = {k.lower() for k, _ in h}
@@ -162,11 +175,40 @@ class Edge:
             elif m["type"] == "http.response.body": egress["n"] += len(m.get("body", b""))
             await send(m)
         # Bodies are read into memory before the sign-in check, so limit them here. Browsers always state a length.
-        have = dict(scope["headers"])
+        refuse = lambda code, why: JSONResponse({"detail": why}, code, {"Connection": "close", "Retry-After": "10"})(scope, receive, out)
+        have, who = dict(scope["headers"]), (scope.get("client") or ("?",))[0]
         n = have.get(b"content-length", b"0")
-        if b"transfer-encoding" in have or not n.isdigit() or int(n) > MAX_BODY:
-            return await JSONResponse({"detail": "Request too large"}, 413, {"Connection": "close"})(scope, receive, out)
-        await self.app(scope, receive, out)
+        if b"transfer-encoding" in have or not n.isdigit() or len(n) > 9 or int(n) > MAX_BODY: return await refuse(413, "Request too large")
+        n = int(n) if int(n) > SMALL else 0
+        if self.held + n > HELD: return await refuse(503, "The server is busy. Try again in a few seconds.")
+        if self.open[who] >= EACH: return await refuse(429, "Too many requests at once. Try again in a few seconds.")
+        reply.packs.set(b"gzip" in have.get(b"accept-encoding", b""))
+        self.held += n; self.open[who] += 1
+
+        async def body():
+            """The request, which must arrive within half a minute; once it has, its bytes are no longer counted."""
+            nonlocal n
+            if not waiting: return await receive()
+            try: m = await asyncio.wait_for(receive(), max(.1, until - time.monotonic()))
+            except TimeoutError: return {"type": "http.disconnect"}
+            if m["type"] != "http.request" or not m.get("more_body"): waiting.clear(); self.held -= n; n = 0
+            return m
+        waiting, until = [True], 0
+        try:
+            if want := self.heavy if HEAVY.match(path) else self.slow if SLOW.match(path) else None:
+                if want is self.heavy:
+                    if self.open[who, "heavy"] >= 3: return await refuse(429, "Your earlier requests of this kind are still being worked on.")
+                    mine = who, "heavy"; self.open[mine] += 1
+                try: await asyncio.wait_for(want.acquire(), WAIT)
+                except TimeoutError: return await refuse(503, "The server is busy. Try again in a few seconds.")
+                lane = want
+            until = time.monotonic() + 30
+            await self.app(scope, body, out)
+        finally:
+            if lane: lane.release()
+            self.held -= n; self.open[who] -= 1
+            if mine: self.open[mine] -= 1
+            self.open -= Counter()                          # drops the zeros
 
 
 app.add_middleware(GZipMiddleware, minimum_size=800, compresslevel=5)
@@ -179,6 +221,12 @@ async def invalid(request: Request, exc: RequestValidationError):
     return JSONResponse({"detail": [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]}, 422)
 
 
+@app.exception_handler(OverflowError)
+async def huge(request: Request, exc: OverflowError):
+    """A number in the address that no ship or record can have."""
+    return JSONResponse({"detail": "Number out of range"}, 422)
+
+
 @app.exception_handler(Exception)
 async def crash(request: Request, exc: Exception):
     log.exception("unhandled error on %s", request.url.path, exc_info=exc)
@@ -187,4 +235,5 @@ async def crash(request: Request, exc: Exception):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8000)), proxy_headers=True, forwarded_allow_ips="127.0.0.1", access_log=False)
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8000)), proxy_headers=True, forwarded_allow_ips="127.0.0.1", access_log=False,
+                timeout_graceful_shutdown=15)         # an open analyst answer must not eat the minute systemd allows for saving

@@ -289,3 +289,18 @@ def test_api_shapes():
     db.write("INSERT INTO space_objects(scene,area,ts,lat,lon,length,kind,mmsi) VALUES('S','X',?,1,2,200,'matched',1),('S','X',?,1,2,200,'small',NULL)", (T, T))
     d = api.detections()
     assert len(d["items"]) == 1 and d["items"][0]["name"] == "SHIP 1"
+
+
+def test_archive_is_only_for_checks_people_start(world, monkeypatch):
+    from config import settings
+    from ingestion import openwaters
+    asked = []
+    def archive(*a):
+        asked.append(a)
+        raise openwaters.Busy("limit")
+    monkeypatch.setattr(settings, "lookups", True)
+    monkeypatch.setattr(openwaters, "track", archive)
+    world(fleet_at_sea()[1:])
+    e, found = scan(monkeypatch)                     # includes follow-up checks of ships that were not found
+    assert e.alerts and space.passes(100)["remark"] == "" and not asked
+    assert "request limit" in space.passes(100, archive=True)["remark"] and len(asked) == 1

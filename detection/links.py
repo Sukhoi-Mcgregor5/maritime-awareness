@@ -19,7 +19,7 @@ from config import settings
 from database import db
 from fleet import fleet, norm
 from ingestion import ownership
-from ontology.entities import INSPECTIONS, KINDS, LISTS, UNDATED, authorities, public_text, role
+from ontology.entities import FIRM, INSPECTIONS, KINDS, LISTS, UNDATED, authorities, public_text, role
 from ontology.geo import in_box
 from ontology.models import AREAS, TYPES, flag_of, valid_imo
 
@@ -210,7 +210,7 @@ def alert_exposed(now: int, limit=3) -> int:
     """Low-severity lead for ships with a firm tie in an analysed area. A few at a time, so that the first run is not a flood."""
     if not fleet.exposure or not fleet.engine: return 0
     due = [v for v in fleet.v.values() if v.imo in fleet.exposure and v.lat is not None and now - v.ts < 3600 and fleet.exposure[v.imo]["points"] >= 20
-           and not _is_sanctioned(v) and now - fleet.engine.recent.get(("exposure", v.mmsi, None), 0) > 30 * 86400]
+           and not _is_sanctioned(v) and not _borrowed(v) and now - fleet.engine.recent.get(("exposure", v.mmsi, None), 0) > 30 * 86400]
     n = 0
     for v in sorted(due, key=lambda v: -fleet.exposure[v.imo]["points"]):
         if n == limit: break
@@ -229,7 +229,9 @@ async def run():
     while True:
         try:
             if settings.live_feeds and time.time() > retry and time.time() - (await asyncio.to_thread(db.get, "links_ts", 0)) > 22 * 3600:
-                retry = time.time() + 3 * 3600
+                # Kept in the database: if this work ever ends the process, the next start must not go straight back to it.
+                if (wait := 3 * 3600 - abs(time.time() - await asyncio.to_thread(db.get, "links_try", 0))) > 0: retry = time.time() + wait; continue
+                await asyncio.to_thread(db.set, "links_try", int(time.time()))
                 info = await asyncio.to_thread(refresh)
                 log.info("ownership refreshed: %d ships, %d parties, %d links", info["ships"], info["parties"], info["links"])
                 _apply(await asyncio.to_thread(compute_exposure))
@@ -260,6 +262,16 @@ def wiki(imo: int, fetch=False) -> tuple[dict | None, str]:
 
 
 # ------------------------------------------------------------------ the graph
+def _borrowed(v) -> bool:
+    """The ship sends an IMO number that belongs to a listed ship it plainly is not."""
+    return bool(v.imo and (m := fleet.match(v)) and m["match"] == "imo?")
+
+
+def _private(r) -> bool:
+    """A person nobody has sanctioned, mostly crew. Naming them beside a sanctioned ship would suggest something no source says."""
+    return r["kind"] == "person" and not r["lists"]
+
+
 class Graph:
     """Collects nodes and edges once each. Ships are keyed by IMO where it is valid, so every source meets at the same node."""
 
@@ -277,16 +289,19 @@ class Graph:
     def ship(self, mmsi=0, imo=0, name="", row=None):
         """Add a ship from the live fleet, a published record, or just a number. Returns its node id."""
         if row: imo, mmsi, name = row["imo"], row["mmsi"], row["name"]
+        own = fleet.v.get(mmsi) if not row else None
+        if own and _borrowed(own): imo = 0                          # another ship's number: none of that ship's records may attach here
         good = valid_imo(imo)
-        v = fleet.v.get(fleet.by_imo.get(imo, 0)) if good else None
+        v = own if own and own.imo == imo else fleet.v.get(fleet.by_imo.get(imo, 0)) if good else None       # two ships may send one number: open on the one asked for
+        if v and v is not own and _borrowed(v): v = None
         v = v or (fleet.v.get(mmsi) if not good or not row else None)
         if v and good and v.imo != imo: v = None                     # the number moved to another hull
-        if v: imo, good = v.imo, valid_imo(v.imo)
+        if v and not (v is own and _borrowed(v)): imo, good = v.imo, valid_imo(v.imo)
         i = f"imo:{imo}" if good else row["id"] if row else f"mmsi:{mmsi}"
         if row is None and good and i not in self.nodes: row = next(iter(db.read("SELECT * FROM link_nodes WHERE imo=? AND kind='vessel'", (imo,))), None)
         if row: self.rows[i] = row["id"]
         m = fleet.match(v) if v else None
-        topics = set(row["topics"].split(";") if row and row["topics"] else ()) | set(m["risk"].split(";") if m and m["match"] != "mmsi" else ())
+        topics = set(row["topics"].split(";") if row and row["topics"] else ()) | set(m["risk"].split(";") if m and m["match"] in FIRM else ())
         number = v.mmsi if v else mmsi or None
         n = {"kind": "vessel", "name": (v and v.name) or name or (f"IMO {imo}" if good else f"MMSI {mmsi}"), "country": flag_of(number) if number else (row or {}).get("country", ""), "topics": sorted(topics),
              "url": (row or {}).get("url") or (m or {}).get("url") or None, "mmsi": number, "imo": imo if good else None, "risk": v.risk if v else None, "live": bool(v and v.lat is not None and time.time() - v.ts < settings.live_hours * 3600),
@@ -303,7 +318,7 @@ class Graph:
         out, n = [], self.nodes[i]
         if key := self.rows.get(i):
             for r in db.read("SELECT p.*,e.kind ek,e.role,e.source,e.start,e.end,e.seen,e.state FROM link_edges e JOIN link_nodes p ON p.id=e.a WHERE e.b=? AND p.kind!='vessel' ORDER BY e.state=0,e.kind='other',p.lists=''", (key,)):
-                if not self.party(r): continue
+                if _private(r) or not self.party(r): continue
                 self.edge(r["id"], i, r["ek"], r["role"], r["source"], r["start"] or r["seen"], r["end"], state=("former", "current", "undated")[r["state"]], seen=r["seen"] or None, basis="reported")
                 if r["ek"] in CONTROL and r["state"] != PAST: out.append(r["id"])
         if n["imo"] and (w := wiki(n["imo"])[0]):
@@ -342,7 +357,7 @@ class Graph:
     def expand_party(self, i, fold=True, limit=MAX_NODES):
         out = []
         for r in db.read("SELECT p.*,e.a ea,e.b eb,e.kind ek,e.role,e.source,e.start,e.end,e.state FROM link_edges e JOIN link_nodes p ON p.id=CASE WHEN e.a=:i THEN e.b ELSE e.a END WHERE (e.a=:i OR e.b=:i) AND p.kind!='vessel' ORDER BY p.lists='',e.state=0 LIMIT 60", {"i": i}):
-            if self.party(r):
+            if not _private(r) and self.party(r):
                 self.edge(r["ea"], r["eb"], r["ek"], r["role"], r["source"], r["start"], r["end"], state=("former", "current", "undated")[r["state"]], basis="reported")
                 if r["ek"] == "owner" and r["eb"] == i and r["state"] != PAST: out.append(r["id"])
         ships = {}
@@ -410,7 +425,8 @@ def graph(mmsi: int, depth: int = 2) -> dict:
     i, how = g.ship(mmsi, imo, name), None
     n = g.nodes[i]
     n |= {"mmsi": mmsi, "root": True, "country": flag_of(mmsi)}
-    if i in g.rows: how = "imo"
+    if v and _borrowed(v): how = "imo?"
+    elif i in g.rows: how = "imo"
     elif not valid_imo(imo) and (r := db.read("SELECT * FROM link_nodes WHERE mmsi=? AND kind='vessel'", (mmsi,))):
         g.rows[i], how = r[0]["id"], "mmsi"          # MMSIs get reassigned, so this stays unconfirmed
     g.grow(i, max(1, min(3, depth)))
@@ -427,7 +443,7 @@ def info() -> dict:
 def entity(i: str) -> dict | None:
     """One party (or a ship we have no signal from): what is published about it, its fleet, and its immediate neighbourhood."""
     r = db.read("SELECT * FROM link_nodes WHERE imo=? AND kind='vessel'", (int(i[4:]),)) if re.fullmatch(r"imo:\d{7}", i) else db.read("SELECT * FROM link_nodes WHERE id=?", (i,))
-    if not r: return None
+    if not r or _private(r[0]): return None
     r = r[0]
     g = Graph()
     ship = r["kind"] == "vessel"
@@ -459,6 +475,6 @@ def search(q: str, limit=25) -> list[dict]:
     """Companies, sanctioned people and ships on record. People who are not sanctioned (crew, mostly) are reachable from their ship only."""
     k = norm(q)
     if len(k) < 2: return []
-    num = int(k.removeprefix("IMO")) if k.removeprefix("IMO").isdigit() else -1
+    num = int(n) if len(n := k.removeprefix("IMO")) == 7 and n.isdecimal() else -1
     return [r | {"lists": [LISTS[x][0] for x in r["lists"].split(";") if x], "sanctioned": bool(r["lists"]), "id": f"imo:{r['imo']}" if r["kind"] == "vessel" and valid_imo(r["imo"]) else r["id"]} for r in db.read(
         "SELECT id,kind,name,country,lists,imo,ships FROM link_nodes WHERE (instr(find,?)>0 OR imo=?) AND (kind!='person' OR lists!='') ORDER BY instr('|'||find,'|'||?)=0,kind='vessel',lists='',ships DESC,name LIMIT ?", (k, num, k, limit))]

@@ -15,6 +15,8 @@ export const num = n => n == null || Number.isNaN(n) ? "–" : nf.format(n);
 export const utc = t => t ? new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ") + "Z" : "–";
 let skew = 0; export const now = () => Math.floor(Date.now() / 1000) + skew, setNow = t => skew = t - Math.floor(Date.now() / 1000);
 export const ago = t => { if (!t) return "never"; const s = Math.max(0, now() - t); return s < 60 ? "now" : s < 3600 ? `${s / 60 | 0} min ago` : s < 172800 ? `${s / 3600 | 0} h ago` : `${s / 86400 | 0} d ago` };
+/* "4779 min" says nothing to a reader. */
+export const plain = s => String(s ?? "").replace(/\b(\d{3,}) min\b/g, (m, n) => n < 120 ? m : n < 2880 ? `${+(n / 60).toFixed(1)} h` : `${+(n / 1440).toFixed(1)} days`);
 export const pos = (a, o) => `${Math.abs(a).toFixed(4)}° ${a < 0 ? "S" : "N"}, ${Math.abs(o).toFixed(4)}° ${o < 0 ? "W" : "E"}`;
 export const band = r => r >= 70 ? 4 : r >= 50 ? 3 : r >= 20 ? 2 : 1, BAND = ["", "Low", "Elevated", "High", "Critical"], BCOL = ["", "--ink3", "--warn", "--ser", "--crit"];
 export const pip = r => `<span class="pip r${band(r)}" title="Risk ${+r}, ${BAND[band(r)].toLowerCase()}">${+r}</span>`;
@@ -32,26 +34,49 @@ export const S = { me: null, map: null, sel: null, view: null, pulse: {}, board:
 export const can = r => ({ viewer: 0, analyst: 1, admin: 2 })[S.me?.role] >= r;
 const ears = {}; export const on = (k, f) => (ears[k] ??= []).push(f), emit = (k, v) => (ears[k] || []).forEach(f => { try { f(v) } catch (e) { console.warn(k, e) } });
 
+/* One request. Gives up on a server that never answers, and lets a person whose session ended sign in and carry on. */
 export async function api(p, opt = {}) {
-  if (opt.json) opt = { ...opt, method: opt.method || "POST", body: JSON.stringify(opt.json), headers: { "Content-Type": "application/json" } };
-  let r; try { r = await fetch("/api" + p, opt) } catch (e) { if (e.name === "AbortError") throw e; throw Error("The server could not be reached. Check your connection.") }
-  if (r.status === 401 && p !== "/login") { location.reload(); throw Error("Signed out") }
-  if (!r.ok) { const d = (await r.json().catch(() => ({}))).detail, e = Error(Array.isArray(d) ? d.map(x => `${x.loc?.at(-1)}: ${x.msg}`).join("; ") : d || `Request failed (${r.status})`); e.status = r.status; throw e }
-  return opt.raw ? r : r.json();
+  const o = opt.json ? { ...opt, method: opt.method || "POST", body: JSON.stringify(opt.json), headers: { "Content-Type": "application/json" } } : opt, stop = new AbortController(), quit = () => stop.abort(); let late = false, r;
+  const timer = setTimeout(() => { late = true; quit() }, o.method && o.method !== "GET" ? 180e3 : 60e3); if (o.signal?.aborted) quit(); o.signal?.addEventListener("abort", quit, { once: true });
+  try { r = await fetch("/api" + p, { ...o, signal: stop.signal }) } catch (e) { if (late) throw Error("The server is taking too long to answer. Try again in a moment."); if (e.name === "AbortError") throw e; throw Error("The server could not be reached. Check your connection.") } finally { clearTimeout(timer) }
+  if (r.status === 401 && p !== "/login") { await signInAgain(); return api(p, opt) }
+  if (!r.ok) { const d = (await r.json().catch(() => ({}))).detail, e = Error(Array.isArray(d) ? d.map(x => `${x.loc?.at(-1)}: ${x.msg}`).join("; ") : d || `The server could not do this (error ${r.status}). Try again in a moment.`); e.status = r.status; throw e }
+  if (o.raw) return r; try { return await r.json() } catch (e) { if (e.name === "AbortError") throw e; throw Error("The server sent an answer that could not be read. Try again.") }
+}
+let asking = null;
+function signInAgain() {
+  return asking ??= new Promise(done => {
+    const d = document.createElement("dialog"); d.id = "again"; d.setAttribute("aria-labelledby", "again-t"); d.innerHTML = `<form class="stack"><h2 id="again-t">Sign in again</h2><p class="dim">Your session has ended. Nothing you were doing is lost.</p><input type="hidden" name="username" autocomplete="username" value="${esc(S.me?.name)}"><label>Password for ${esc(S.me?.name)}<input name="password" type="password" autocomplete="current-password" required></label><p class="err" role="alert"></p><div class="two"><button class="primary">Sign in</button><button type="button">Leave</button></div></form>`;
+    document.body.append(d); d.oncancel = e => e.preventDefault(); $("[type=button]", d).onclick = () => location.replace("/"); d.showModal();
+    $("form", d).onsubmit = async e => { e.preventDefault(); const b = $(".primary", d); b.disabled = true; try { S.me = await api("/login", { json: Object.fromEntries(new FormData(e.target)) }); asking = null; d.close(); d.remove(); done() } catch (x) { $(".err", d).textContent = x.message; e.target.password.select() } b.disabled = false };
+  });
+}
+/* Saves a file through a normal request, so a refusal shows as a message instead of replacing the page. */
+export async function download(p) {
+  const r = await api(p, { raw: true }), a = document.createElement("a"); a.href = URL.createObjectURL(await r.blob()); a.download = /filename="?([^";]+)/.exec(r.headers.get("content-disposition") || "")?.[1] || p.split("?")[0].split("/").at(-1); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 30e3);
 }
 export const maybe = (p, d = null) => api(p).catch(e => { if (e.status !== 404) console.warn(p, e.message); return d });   // optional sources: carry on without them
 export function toast(msg, fn, kind = "") {
-  const e = document.createElement(fn ? "button" : "div"); e.textContent = msg; e.className = kind; $("#toasts").append(e);
+  const box = $("#toasts"); for (const t of [...box.children]) if (t.textContent === msg) t.remove(); while (box.children.length > 3) box.firstChild.remove();
+  const e = document.createElement(fn ? "button" : "div"); e.textContent = msg; e.className = kind; box.append(e);
   if (fn) e.onclick = () => { fn(); e.remove() }; setTimeout(() => e.remove(), fn ? 12000 : 5000);
 }
-export const guard = f => async (...a) => { try { return await f(...a) } catch (e) { if (e.name !== "AbortError") toast(e.message, null, "bad") } };
+/* What to tell a person: a fault in our own code is not their language. */
+export const say = e => { if (["TypeError", "ReferenceError", "RangeError", "SyntaxError"].includes(e?.name)) { console.warn(e); return "Something went wrong here. Try again, or reload the page." } return e?.message || "Something went wrong here." };
+export const guard = f => async (...a) => { try { return await f(...a) } catch (e) { if (e.name !== "AbortError") toast(say(e), null, "bad") } };
 export function dialog(html, submit) {
-  const d = $("#dlg"); d.className = ""; d.innerHTML = `<form class="stack">${html}<p class="err" role="alert"></p></form>`; name(d); d.showModal();
-  $("form", d).onsubmit = async e => { e.preventDefault(); if (e.submitter?.value === "cancel") return d.close(); const b = e.submitter; if (b) b.disabled = true; try { await submit?.(new FormData(e.target), e.submitter?.value); d.close() } catch (x) { $(".err", d).textContent = x.message } finally { if (b) b.disabled = false } };
+  const d = $("#dlg"); d.onclick = null; d.className = ""; d.innerHTML = `<form class="stack">${html}<p class="err" role="alert"></p></form>`; name(d); d.showModal();
+  $("form", d).onsubmit = async e => { e.preventDefault(); if (e.submitter?.value === "cancel") return d.close(); const b = e.submitter; if (b) b.disabled = true; try { await submit?.(new FormData(e.target), e.submitter?.value); d.close() } catch (x) { $(".err", d).textContent = say(x) } finally { if (b) b.disabled = false } };
 }
-export function sheet(html, cls = "") { const d = $("#dlg"); d.className = cls; d.innerHTML = `<div class="stack">${html}<div><button data-ok autofocus>Close</button></div></div>`; name(d); $("[data-ok]", d).onclick = () => d.close(); d.showModal(); return d }
+export function sheet(html, cls = "") { const d = $("#dlg"); d.onclick = null; d.className = cls; d.innerHTML = `<div class="stack">${html}<div><button data-ok autofocus>Close</button></div></div>`; name(d); $("[data-ok]", d).onclick = () => d.close(); d.showModal(); return d }
 const name = d => { const h = $("h2", d); if (h) { h.id = "dlg-t"; d.setAttribute("aria-labelledby", "dlg-t") } else d.removeAttribute("aria-labelledby") };
 export const BTNS = l => `<div class="two"><button class="primary">${l}</button><button value="cancel" formnovalidate>Cancel</button></div>`;
+
+/* Redraws a list without losing the reader's place: unchanged content is left alone, and keyboard focus returns to the same item. */
+export function put(el, html, always) {
+  if (!el || (el.h === html && !always)) return; const a = document.activeElement, k = e => JSON.stringify(e.dataset), was = el.contains(a) && a !== el ? k(a) : null, top = el.scrollTop; el.innerHTML = el.h = html; el.scrollTop = top;
+  if (was) $$("button,summary,a,input", el).find(e => k(e) === was)?.focus({ preventScroll: true });
+}
 
 /* ---------------------------------------------------------------- charts */
 export function line(el, pts, { label, unit = "", h = 110, hover }) {

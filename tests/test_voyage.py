@@ -286,3 +286,28 @@ def test_endpoints():
     c = TestClient(app); add(244000050, dest="NLRTM")
     assert c.get("/voyage/244000050").json()["ship"]["length"] == 250 and c.get("/voyage/999").status_code == 404
     assert c.get("/voyage/arrivals?port=NLRTM").json()["port"]["name"] == "Rotterdam" and c.get("/voyage/arrivals?port=Nowhereville").status_code == 404
+
+
+# ---------------------------------------------------------------- statements that were once wrong
+# Standard modern hulls, published deadweights (Maritime Optima, December 2026): Hanna, Behdokht, Morea, Skiron's class mate Charoit, a coaster.
+@pytest.mark.parametrize("kind,L,B,dwt", [("tanker", 183, 32, 51308), ("bulk", 190, 32, 53565), ("bulk", 199, 32, 63280), ("tanker", 241, 42, 105852), ("general", 95, 13, 4228), ("gas", 205, 32, 44617)])
+def test_standard_ships_are_not_underrated(kind, L, B, dwt):
+    low, _, high = ships.hull(kind, L, B)["deadweight"]
+    assert low < dwt < high
+
+
+def test_an_empty_suezmax_has_a_range_not_a_ceiling():
+    h = ships.hull("tanker", 273, 48, 9.2); low, high = ships.empty(h, 273)
+    assert 6.5 < low < 9.2 < high and ships.load(h, 273, 9.2)["state"] == "ballast"
+
+
+def test_a_jammed_track_does_not_add_miles():
+    t = [(i * 600, 59.9, 25 + i * .03, 9, 90) for i in range(40)]
+    bad = [p if i % 7 else (p[0], 55.0, 20.0, 9, 90) for i, p in enumerate(t, 1)]
+    miles = lambda pts: sum(nm(a[1], a[2], b[1], b[2]) for a, b in zip(pts, pts[1:]))
+    assert miles(bad) > 1000 and miles(voyage.sane(bad)) < 1.1 * miles(t) and voyage.sane(t) == t
+
+
+def test_a_wind_farm_ship_carries_no_grain():
+    assert ships.work_boat("ESVAGT NJORD", "DUDGEON WINDFARM", 84) and ships.work_boat("X", "HORNSEA WIND FARM", 90)
+    assert not ships.work_boat("LADY HEDWIG", "RIGA", 95) and not ships.work_boat("OLYMPIC LION", "RIGA", 330)

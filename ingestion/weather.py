@@ -8,10 +8,11 @@ from collections import deque
 import httpx
 
 from config import settings
+from ingestion import fetch
 
 log = logging.getLogger("weather")
 _http = httpx.Client(timeout=12, headers={"User-Agent": "maritime-awareness/2.0"})
-_lock, _calls, _cache = threading.Lock(), deque(), {}
+_lock, _calls, _cache, _down = threading.Lock(), deque(), {}, {}      # _down: host -> when to try again after a failure
 HOURLY, DAILY, TTL = 400, 4000, 1800
 WIND = "wind_speed_10m,wind_gusts_10m,wind_direction_10m,visibility"
 SEA = "wave_height,wave_period,ocean_current_velocity,ocean_current_direction"
@@ -22,16 +23,18 @@ def _get(host, path, params):
     key, now = (host, path, tuple(sorted(params.items()))), time.time()
     with _lock:
         if (c := _cache.get(key)) and now - c[0] < TTL: return c[1]
+        if now < _down.get(host, 0) <= now + 60: return None
         while _calls and now - _calls[0] > 86400: _calls.popleft()
         if len(_calls) >= DAILY or sum(1 for t in _calls if now - t < 3600) >= HOURLY: return None
         _calls.append(now)
         if len(_cache) > 400: _cache.clear()
     try:
-        r = _http.get(f"https://{host}{path}", params=params)
+        r = fetch.get(f"https://{host}{path}", _http, limit=1 << 20, seconds=20, params=params)
         r.raise_for_status()
         d = r.json()
     except Exception as e:
         log.info("weather lookup failed: %s", type(e).__name__)
+        if not (isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 404)): _down[host] = time.time() + 60
         return None
     with _lock: _cache[key] = (now, d)
     return d

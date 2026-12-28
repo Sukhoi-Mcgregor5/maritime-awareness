@@ -233,3 +233,28 @@ def test_endpoints(g):
     assert c.get("/api/links/search?q=bad").json()[0]["name"].startswith("BAD LINE") and c.get("/api/links/entity/nope").status_code == 404
     r = c.get("/api/links/511000001").json()
     assert {"nodes", "edges", "truncated", "root", "exposure", "facts", "facts_state", "info"} <= r.keys() and c.get("/api/links/511000001?depth=9").status_code == 422
+
+
+def test_a_borrowed_number_brings_no_owners(g):
+    """A small boat sending a sanctioned tanker's IMO number must not inherit its owners, listing or score, whichever was heard last."""
+    fleet.set_listings([{"id": "s1", "imo": imo(1), "mmsi": 511000001, "name": "S1", "risk": "sanction", "datasets": "us_ofac_sdn", "flag": "", "url": "", "aliases": ""}])
+    tanker = sail(511000001, 1, "S1"); tanker.length = 250
+    boat = sail(563000001, 1, "FAIR WINDS"); boat.length = 14                       # heard last, so it holds the number
+    fleet.exposure = {imo(1): {"points": 45, "reason": "Owned by BAD LINE", "path": ["BAD LINE"], "source": "ua_war_sanctions", "url": ""}}
+    x = links.graph(563000001, 2); me = next(n for n in x["nodes"] if n["id"] == x["root"])
+    assert x["match"] == "imo?" and me["name"] == "FAIR WINDS" and not me["sanctioned"] and not any(n["kind"] == "company" for n in x["nodes"])
+    y = links.graph(511000001, 2); me = next(n for n in y["nodes"] if n["id"] == y["root"])
+    assert me["name"] == "S1" and me["sanctioned"] and "bad" in {n["id"] for n in y["nodes"]}
+    fleet.rescore(tanker); factors = fleet.rescore(boat)[1]
+    assert "BAD LINE" not in str(factors) and boat.risk < 20 and links.alert_exposed(int(time.time())) == 0
+
+
+def test_two_ships_with_one_number_open_on_the_one_asked_for(g):
+    sail(511000001, 1, "HELEN"); sail(511000002, 1, "GAS PACIFIC")
+    for m, name in ((511000001, "HELEN"), (511000002, "GAS PACIFIC")):
+        x = links.graph(m, 1); assert next(n for n in x["nodes"] if n["id"] == x["root"])["name"] == name
+
+
+def test_unsanctioned_people_are_not_named(g):
+    sail(511000004, 4, "S4")
+    assert "A Captain" not in json.dumps(links.graph(511000004, 3)) and links.entity("capt") is None and links.entity("boss")

@@ -189,7 +189,7 @@ def _parse(raw, at):
         rest = ORDERS.sub(" ", last).strip()
         h = _segment(rest, at) if len(key(rest)) > 3 else None
         if h and h[0]: return out | {"port": h[0], "kind": "orders", "confidence": "medium" if h[1] != "low" else "low", "note": "Waiting for orders near this port"}
-        return out | {"kind": "orders", "note": "Waiting for orders: no destination yet"}
+        return out | {"kind": "orders", "note": "No port given: the text means open sea or waiting for orders"}
     h = _segment(last, at)
     if not h: return out
     if h[0] and h[1] != "high" and re.search(r"\b(STRAITS?|CHANNEL|GULF|SEA|CANAL)\b", last): return out | {"note": "Names a stretch of water, not a port"}

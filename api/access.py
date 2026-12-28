@@ -10,6 +10,7 @@ from collections import deque
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 import notify
+from api.reply import Route
 from database import audit, db
 from ingestion import geoip
 
@@ -115,7 +116,7 @@ def rows(user="", event="", limit=200, offset=0):
 
 
 def make_router(admin):
-    router = APIRouter(tags=["access"], dependencies=[Depends(admin)])
+    router = APIRouter(route_class=Route, tags=["access"], dependencies=[Depends(admin)])
 
     @router.get("/access")
     def access(user: str = "", event: str = "", offset: int = Query(0, ge=0, le=10**9)):

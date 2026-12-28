@@ -3,11 +3,12 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from api.auth import current
+from api.reply import Route
 from database import db
 from detection import links
 from fleet import fleet
 
-router = APIRouter(prefix="/links", tags=["links"], dependencies=[Depends(current)])
+router = APIRouter(route_class=Route, prefix="/links", tags=["links"], dependencies=[Depends(current)])
 
 
 @router.get("/search")

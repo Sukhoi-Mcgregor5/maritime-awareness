@@ -3,7 +3,6 @@
 import gzip
 import ipaddress
 import logging
-import shutil
 import time
 from pathlib import Path
 
@@ -11,10 +10,12 @@ import httpx
 import maxminddb
 
 from config import settings
+from ingestion import fetch
 
 log = logging.getLogger("geoip")
 DIR = Path(settings.db_path).parent / "geo"
 _db: dict = {}
+LARGEST = 400 << 20           # bytes; the city file unpacks to about 130 MB
 
 
 def load():
@@ -40,8 +41,11 @@ def refresh():
                     if r.status_code == 404: continue
                     r.raise_for_status()
                     with gz.open("wb") as f:
-                        for c in r.iter_bytes(1 << 16): f.write(c)
-                with gzip.open(gz) as a, tmp.open("wb") as b: shutil.copyfileobj(a, b, 1 << 18)
+                        for c in fetch.pieces(r, LARGEST, 900): f.write(c)
+                with gzip.open(gz) as a, tmp.open("wb") as b:
+                    while c := a.read(1 << 18):
+                        if b.tell() > LARGEST: raise fetch.TooMuch("sent too much data")
+                        b.write(c)
                 maxminddb.open_database(str(tmp), maxminddb.MODE_MMAP).get("1.1.1.1")       # readable before it replaces the old one
                 tmp.replace(dst)
                 stamp.write_text(m)

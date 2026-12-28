@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -44,6 +45,7 @@ class DB:
     def __init__(self, path: str):
         self.path = path
         Path(path).parent.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("SQLITE_TMPDIR", str(Path(path).parent.resolve()))      # large sorts spill to the disk, not to a /tmp that may be memory
         self._lock, self._local = threading.Lock(), threading.local()
         self._w = self._connect(6000)
         self._w.execute("PRAGMA page_size=16384")

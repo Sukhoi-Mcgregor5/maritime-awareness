@@ -14,6 +14,7 @@ from config import settings
 from database import db
 from fleet import unpack
 from detection.baseline import KEEP, SLOT, Baseline, rcell
+from ontology.entities import FIRM
 from ontology.geo import cables_near, dead_reckon, in_box, in_polygon, nearest_port, nm, on_cable, ports, reversals, shore_nm, thin
 from ingestion import openwaters
 from ontology.models import AREAS, SOURCE_BOXES, TYPES, Vessel, flag_of, valid_imo
@@ -449,7 +450,8 @@ class Engine:
 
     def _listed_near(self, spots, v, t0, t1):
         """A sanctioned ship lying slow or stopped within 6 NM of where the gap began or ended. One sailing past means nothing."""
-        return next((w for w in self.f.v.values() if w is not v and w.listing and w.risk >= 70 and w.lat is not None and (w.sog or 0) < 4 and t0 <= w.ts <= t1 + 3600 and any(nm(*s, w.lat, w.lon) < 6 for s in spots)), None)
+        return next((w for w in self.f.v.values() if w is not v and w.listing and w.lat is not None and (w.sog or 0) < 4 and t0 <= w.ts <= t1 + 3600 and any(nm(*s, w.lat, w.lon) < 6 for s in spots)
+                     and (m := self.f.match(w)) and m["match"] in FIRM and "sanction" in m["risk"].split(";")), None)
 
     # ------------------------------------------------------------------ side by side
     def sweep_pairs(self, now):
@@ -577,11 +579,11 @@ class Engine:
         if d.get("outcome"): return None
         if k == "dark":
             hours, moved, sog = d.get("gap_hours"), d.get("moved_nm"), max(4, d.get("sog") or 4)
-            if hours is None: return "unverified", "Raised under earlier, looser rules and the ship was not heard here again. Reception at the time cannot be checked any more"
+            if hours is None: return "unverified", "The ship was not heard here again, and reception at the time can no longer be checked"
             spare = hours - moved / sog
             if spare < max(3, .35 * hours): return "explained", f"Heard again after {hours:g} h, {moved:.0f} NM on, which fits normal sailing: most likely a reception gap"
             if length < 90 or hours > 30 or self.base.loss(lat, lon) > EDGE or self.base.usual(lat, lon) < .6 or nearest_port(*d["reappeared"])[1] < 15 or spare < .6 * hours:
-                return "unverified", "Raised under earlier, looser rules. Reception here is patchy, or a port call or slow sailing would explain it"
+                return "unverified", "Not enough to go on. Reception here is patchy, or a port call or slow sailing would explain it"
         elif k == "loiter":
             if (n := self.base.waiting(lat, lon)) >= WAITING: return "explained", f"Ships stopped here about {n:.0f} times in recent days: a known waiting area"
             if length < 100 or nearest_port(lat, lon)[1] < 45: return "explained", "A few hours of waiting near a port is ordinary"

@@ -1,7 +1,7 @@
 /* Start-up, sign-in, header, keyboard and the 20-second heartbeat. */
 import { $, S, on, emit, api, toast, guard, num, ago, store, quiet, phone, now, alertName } from "./core.js";
 import { initAll } from "./tabs.js";
-import { initMap, fleet, tick, loadAlerts, alerts, isDrawing, stopDraw, finishDraw, toggleGlobe, toggleLayers, toggleReplay, fly, syncLayers } from "./map.js";
+import { initMap, fleet, tick, loadAlerts, alerts, closer, isDrawing, stopDraw, finishDraw, toggleGlobe, toggleLayers, toggleReplay, fly, syncLayers } from "./map.js";
 import { openShip, closeFile, context, params, step } from "./file.js";
 import { show, hide, rail, openAlert, nextAlert, pickAlert, snap, NAMES, allowed } from "./panels.js";
 import { startOverview, layout, dock } from "./overview.js";
@@ -13,12 +13,13 @@ async function beat() {
   if (document.hidden) return; const f = $("#feed"), t = $("b", f);
   try {
     const p = S.pulse = await api("/pulse"), ok = p.connected && p.lag != null && p.lag < 1500; f.className = "feed " + (ok ? p.down.length ? "part" : "ok" : "bad"); t.textContent = ok ? (p.down.length ? `Live, ${p.down.length} of 3 feeds down` : "Live") : p.lag == null ? "Waiting for feed" : `Feed down ${ago(p.now - p.lag)}`; f.title = t.textContent;
-    if (lastAlert && p.last > lastAlert) { const was = lastAlert; await loadAlerts(); [...alerts.values()].filter(a => a.id > was && a.severity >= 3).sort((a, b) => b.severity - a.severity).slice(0, 3).forEach(a => { toast(`${a.label}: ${alertName(a)}`, () => { show("alerts"); openAlert(a.id) }, "sev" + a.severity); if (store.get("notify") && window.Notification?.permission === "granted") try { new Notification(a.label, { body: `${alertName(a)}: ${a.title}`, tag: "a" + a.id }) } catch { } }) }
+    if (lastAlert && p.last > lastAlert) { const was = lastAlert; await loadAlerts(false, p.last); [...alerts.values()].filter(a => a.id > was && a.severity >= 3).sort((a, b) => b.severity - a.severity).slice(0, 3).forEach(a => { toast(`${a.label}: ${alertName(a)}`, () => { show("alerts"); openAlert(a.id) }, "sev" + a.severity); if (store.get("notify") && window.Notification?.permission === "granted") try { new Notification(a.label, { body: `${alertName(a)}: ${a.title}`, tag: "a" + a.id }) } catch { } }) }
     lastAlert = p.last; rail(); emit("pulse", p);
-  } catch { f.className = "feed bad"; t.textContent = "Server unreachable" }
+  } catch { f.className = "feed bad"; f.title = t.textContent = "Server unreachable"; S.pulse = { ...S.pulse, lost: true }; emit("pulse", S.pulse) }
 }
 on("beat", beat);
-function focusMode(v = !document.body.classList.contains("focus")) { document.body.classList.toggle("focus", v); if (v) { hide(); if (S.sel) closeFile() } layout(); $("#unfocus").hidden = !v; if (v) $("#unfocus").focus(); else { const k = store.get("before", "overview"); if (!phone.matches) show(k) } }
+let before = null;
+function focusMode(v = !document.body.classList.contains("focus")) { if (v) before = S.view; document.body.classList.toggle("focus", v); if (v) { hide(); if (S.sel) closeFile() } layout(); $("#unfocus").hidden = !v; if (v) $("#unfocus").focus(); else { if (!phone.matches && before) show(before) } }
 on("focus", () => focusMode()); $("#unfocus").onclick = () => focusMode(false);
 const signOut = guard(async () => { await api("/logout", { method: "POST" }); location.replace("/") }); on("signout", signOut);
 
@@ -26,7 +27,7 @@ async function start() {
   let r; try { r = await fetch("/api/me") } catch { r = { status: 0 } } if (r.status !== 200) { $("#login").hidden = false; stopGlobe = backdrop($("#globe")); if (r.status !== 401) $("#login .err").textContent = "The server could not be reached. Try again in a moment."; if (!phone.matches) $("#login input").focus(); return }
   S.me = await r.json(); stopGlobe?.(); $("#login").remove();   // a hidden password form would make browsers fill other fields
   $("#app").hidden = false; $("#user").innerHTML = `<i></i><span></span>`; $("#user i").textContent = S.me.name[0].toUpperCase(); $("#user span").textContent = S.me.name; $("#user").setAttribute("aria-label", `Account: ${S.me.name}`);
-  const h = params(), v = +h.get("v"), p = h.get("p"), k = allowed(p) ? p : store.get("view", "overview"); layout(); rail(); const ready = initMap();
+  const h = params(), v = +h.get("v"), p = h.get("p"), k = allowed(p) ? p : store.get("view", "overview"); layout(); rail(); const ready = initMap().catch(e => { console.warn("map", e); $("#map").innerHTML = `<div class="nomap"><b>The map cannot be drawn in this browser</b><p>It needs WebGL, which is switched off or not supported here. Lists, alerts and vessel files still work.</p></div>` });
   on("map", async () => { if (v) openShip(v, !h.get("map"), { t: h.get("t") || "brief", push: false, focus: false }); await initAll(context(new AbortController().signal)); syncLayers() });
   if (!v || !phone.matches) k && allowed(k) && show(k); await beat(); loadAlerts(); startOverview(); await ready;
   const clock = () => $("#clock").textContent = new Date(now() * 1000).toISOString().slice(11, 16) + " UTC"; clock(); setInterval(clock, 5e3);
@@ -48,7 +49,7 @@ $("#menu").onclick = guard(async e => { const d = e.target.dataset; menu(false);
 document.addEventListener("click", async e => { if (!e.target.closest("#tools,#layers,#dlg,dialog") && !$("#layers").hidden && e.detail) toggleLayers(false); if (!e.target.closest("#menu,#user")) menu(false); if (e.target.closest("[data-sources]")) (await import("./core.js")).sources() });
 
 /* ---------------------------------------------------------------- keyboard and history */
-const K = { o: () => show("overview", null, { focus: true }), a: () => show("alerts", null, { focus: true }), v: () => show("vessels", null, { focus: true }), z: () => show("zones", null, { focus: true }), t: () => show("analytics", null, { focus: true }), s: () => show("signals", null, { focus: true }), i: () => show("analyst"), e: () => dock(), f: () => focusMode(), g: toggleGlobe, l: () => toggleLayers(), r: toggleReplay, "[": () => step(-1), "]": () => step(1), j: () => S.view === "alerts" && nextAlert(1), k: () => S.view === "alerts" && nextAlert(-1), x: pickAlert, c: () => { const v = S.sel && fleet.get(S.sel); if (v) fly(v.lon, v.lat, Math.max(S.map.getZoom(), 10)) }, "?": help };
+const K = { o: () => show("overview", null, { focus: true }), a: () => show("alerts", null, { focus: true }), v: () => show("vessels", null, { focus: true }), z: () => show("zones", null, { focus: true }), t: () => show("analytics", null, { focus: true }), s: () => show("signals", null, { focus: true }), i: () => show("analyst"), e: () => dock(), f: () => focusMode(), g: toggleGlobe, l: () => toggleLayers(), r: toggleReplay, "[": () => step(-1), "]": () => step(1), j: () => S.view === "alerts" && nextAlert(1), k: () => S.view === "alerts" && nextAlert(-1), x: pickAlert, c: () => { const v = S.sel && fleet.get(S.sel); if (v) fly(v.lon, v.lat, closer(10)) }, "?": help };
 document.addEventListener("keydown", e => {
   if (!S.me) return; const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) && document.activeElement.type !== "checkbox";
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); return $("#pal").open ? $("#pal").close() : palette() }

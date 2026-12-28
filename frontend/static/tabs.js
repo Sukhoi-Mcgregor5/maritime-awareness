@@ -1,3 +1,4 @@
+import { say } from "./core.js";
 /* Hosts feature modules (mods/*.js): loads them on demand, gives each a private element and a context, and contains their failures.
    A module exports  title  and  async render(el, v, ctx);  optionally  init(ctx),  cleanup(),  async panel(el, ctx, arg)  (arg is also ctx.arg).
    mods/<name>.css is loaded with the module. ctx.signal fires when the vessel file closes or another ship opens; panes stay alive while you switch tabs. */
@@ -11,7 +12,7 @@ export function load(name) {
 }
 function failed(el, e, retry) {
   console.warn("module", e); el.innerHTML = `<div class="empty"><b>This section could not be loaded.</b><p class="sm dim"></p><button>Try again</button></div>`;
-  el.querySelector("p").textContent = /imported module|importing/i.test(e?.message) ? "It could not be downloaded. Check your connection." : e?.message || "Unknown error"; el.querySelector("button").onclick = retry;
+  el.querySelector("p").textContent = /imported module|importing/i.test(e?.message) ? "It could not be downloaded. Check your connection." : say(e); el.querySelector("button").onclick = retry;
 }
 /* Runs a module function inside its own boundary. */
 export async function mount(el, name, fn, ctx, ...args) {

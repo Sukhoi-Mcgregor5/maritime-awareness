@@ -23,10 +23,10 @@ from pathlib import Path
 from config import settings
 from database import db
 from detection import links, signals, space, voyage
-from detection.risk import SETTLED
+from detection.risk import SETTLED, WATCH_FLAGS
 from fleet import fleet, norm
 from ingestion import weather
-from ontology.entities import LISTS
+from ontology.entities import FIRM, LISTS, MATCH, and_list, list_name, sanctioned_by
 from ontology.geo import nearest_port, nm, shore_nm
 from ontology.models import ALERT_TYPES, NAV, TYPES, Vessel, flag_of, valid_imo
 
@@ -44,26 +44,25 @@ KIND = {"dark": "silence", "sts": "meeting", "jump": "position", "cable": "locat
 WINDOW = 30 * 86400
 CROWD = 5                      # this many other ships doing the same thing nearby makes it the place, not the ship
 GALE_KN, ROUGH_M = 34, 4       # Beaufort 8, and WMO sea state 6 ("very rough")
-DSET = {"us_ofac_sdn": "US OFAC sanctions list", "us_trade_csl": "US Consolidated Screening List", "ua_war_sanctions": "Ukraine war sanctions register", "eu_sanctions_map": "EU sanctions map",
-        "eu_journal_sanctions": "EU Official Journal", "eu_fsf": "EU financial sanctions", "ca_dfatd_sema_sanctions": "Canada SEMA", "ch_seco_sanctions": "Switzerland SECO", "gb_fcdo_sanctions": "UK sanctions list",
-        "un_1718_vessels": "UN 1718 (North Korea) vessels", "tokyo_mou_detention": "Tokyo MoU detentions", "black_sea_mou_detention": "Black Sea MoU detentions", "abuja_mou_detention": "Abuja MoU detentions",
-        "paris_mou_banned": "Paris MoU bans", "us_cbp_forced_labor": "US CBP forced labour findings"}
 TITLES = {"sanctions": "Sanctions evasion", "transfer": "Covert ship-to-ship transfer", "falsification": "False position reports", "jamming": "GPS jamming in the area",
-          "identity": "Identity manipulation", "cable": "Threat to cables or pipelines", "smuggling": "Smuggling pattern", "distress": "Distress or technical problem", "ordinary": "Ordinary trade"}
+          "identity": "Identity manipulation", "cable": "Threat to cables or pipelines", "smuggling": "Smuggling pattern", "distress": "Distress or technical problem", "ordinary": "Ordinary activity"}
 KINDS = {"list": "sanctions and watch lists", "ownership": "ownership records", "silence": "AIS gaps", "meeting": "meetings with other ships", "position": "position reports", "area": "other ships nearby", "location": "where it slowed or waited",
          "cargo": "draught changes", "satellite": "satellite images", "route": "route", "identity": "identity broadcasts", "voyage": "port calls", "beacon": "distress beacon"}
 iso = lambda t: time.strftime("%d %b %H:%M UTC", time.gmtime(t)) if t else "unknown time"
 PLURAL = {"slow pass over a cable route": "slow passes over cable routes", "period of loitering": "periods of loitering", "draught change at sea": "draught changes at sea", "satellite check that did not find it": "satellite checks that did not find it"}
+hours = lambda h: "less than an hour" if h < 1 else plural(round(h), "hour") if h < 48 else f"{h / 24:.1f} days"
+COUNTRY = {"RU": "Russia", "IR": "Iran", "KP": "North Korea", "VE": "Venezuela", "SY": "Syria", "BY": "Belarus", "CU": "Cuba"}
 plural = lambda n, w: f"{n} " + (w if n == 1 else PLURAL.get(w, w + "s"))
 
 
 # ------------------------------------------------------------------ gathering
-_pool = ThreadPoolExecutor(3, "assess")
+_pool, _outside = ThreadPoolExecutor(3, "assess"), ThreadPoolExecutor(3, "assess-outside")     # a slow service keeps its threads busy after we stop waiting, so it gets its own
+OUTSIDE = {"weather", "voyage"}
 
 
 def isolated(calls: dict, limit=6.0):
     """({name: result}, {name: why it failed}); one broken or slow source never stops the assessment."""
-    jobs = {k: _pool.submit(f) for k, f in calls.items()}
+    jobs = {k: (_outside if k in OUTSIDE else _pool).submit(f) for k, f in calls.items()}
     wait(jobs.values(), timeout=limit)
     out, bad = {}, {}
     for k, j in jobs.items():
@@ -165,13 +164,13 @@ def gather(mmsi: int, deep=True, ctx: Around | None = None) -> dict:
             r = [w] if w else db.read("SELECT name,length,type,imo FROM vessels WHERE mmsi=?", (o,))
             l = fleet.match(w) if w else None
             partners[o] = {"name": (w.name if w else r[0]["name"] if r else "") or f"MMSI {o}", "length": (w.length if w else r[0]["length"] if r else 0) or 0,
-                           "sanctioned": bool(l and l["match"] != "mmsi" and "sanction" in l["risk"].split(";")), "shadow": bool(l and l["match"] != "mmsi" and "mare.shadow" in l["risk"]),
+                           "sanctioned": bool(l and l["match"] in FIRM and "sanction" in l["risk"].split(";")), "shadow": bool(l and l["match"] in FIRM and "mare.shadow" in l["risk"]),
                            "url": l and l["url"], "exposure": fleet.exposure.get(w.imo) if w and w.imo else None}
     return {"now": now, "mmsi": mmsi, "deep": deep, "name": v.name, "imo": v.imo, "type": TYPES[v.type], "klass": v.klass, "flag": flag_of(mmsi), "length": v.length or 0, "lat": v.lat, "lon": v.lon, "sog": v.sog, "nav": v.nav,
             "ts": v.ts, "dest": v.dest, "static_ts": v.static_ts, "tracked": mmsi in fleet.v, "shore": shore_nm(v.lat, v.lon) if v.lat is not None else None, "port": nearest_port(v.lat, v.lon) if v.lat is not None else None,
-            "listing": m and {k: m[k] for k in ("id", "name", "risk", "datasets", "url", "match", "imo", "aliases")}, "exposure": got.get("links"), "alerts": alerts, "partners": partners,
+            "listing": m and {k: m.get(k) for k in ("id", "name", "risk", "datasets", "url", "match", "imo", "aliases", "records")}, "exposure": got.get("links"), "alerts": alerts, "partners": partners,
             "identity": db.read("SELECT id,ts,field,old,new FROM identity WHERE mmsi=? AND ts>? ORDER BY ts", (mmsi, now - 90 * 86400)),
-            "twins": [r["mmsi"] for r in db.read("SELECT mmsi FROM vessels WHERE imo=? AND mmsi!=? AND ts>?", (v.imo, mmsi, now - WINDOW))] if v.imo and valid_imo(v.imo) else [],
+            "twins": [r for r in db.read("SELECT mmsi,name,length FROM vessels WHERE imo=? AND mmsi!=? AND ts>?", (v.imo, mmsi, now - WINDOW))] if v.imo and valid_imo(v.imo) else [],
             "track": [p[:4] for p in got.get("track") or []], "space": got.get("space") or [], "voyage": got.get("voyage") or {}, "news": got.get("news") or [], "weather": got.get("weather") or {}, "failed": bad, "around": ctx or around()}
 
 
@@ -217,8 +216,8 @@ def unexplained(d) -> float | None:
     return h - moved / sog if h and moved is not None and sog >= 3 else None
 
 
-def residual(a, c: Around, partner=None, wx=None, imo_flips=False, wait_nm=None, seen=()) -> tuple[float, list, list]:
-    """(weight left after context, [innocent reasons], [aggravating reasons]) for one alert."""
+def residual(a, c: Around, partner=None, wx=None, imo_flips=False, wait_nm=None, seen=(), length=0, stops=()) -> tuple[float, list, list]:
+    """(weight left after context, [innocent reasons], [aggravating reasons]) for one alert. `length` is the ship's own, `stops` its [(arrived, left, place)]."""
     k, d = a["type"], a["details"]
     w, ease, odd = W.get(k, 0), [], []
     if not w: return 0, ease, odd
@@ -231,7 +230,8 @@ def residual(a, c: Around, partner=None, wx=None, imo_flips=False, wait_nm=None,
         h, moved, lost = d.get("gap_hours"), d.get("moved_nm"), unexplained(d)
         if lost is not None:
             if lost <= max(2, h * .25): w -= 1; ease.append(f"It reappeared {moved:.0f} NM on after {h:.0f} h, which fits steady sailing with no long stop")
-            elif lost >= 4 and not any(d.get("last_seen", a["ts"]) < t < (a["ended"] or 0) for t in seen): w += 1; odd.append(f"it covered only {moved:.0f} NM in a {h:.0f} h gap, which leaves about {lost:.0f} h unaccounted for")
+            elif lost >= 4 and not any(d.get("last_seen", a["ts"]) < t < (a["ended"] or 0) for t in seen): w += .5 if n >= CROWD else 1; odd.append(f"it covered only {moved:.0f} NM in a {h:.0f} h gap, which leaves about {lost:.0f} h unaccounted for")
+            if lost >= 4 and (at := next((s for s in stops if s[0] < (a["ended"] or 0) + 6 * 3600 and (s[1] or 9e9) > a["ts"]), None)): w -= 1; ease.append(f"It was lying still {at[2]} during the gap or within 6 h of it, which explains the slow progress")
         if any(d.get("last_seen", a["ts"]) < t < (a["ended"] or 0) for t in seen): w -= 1.5; ease.append("A satellite image taken during the gap shows a ship of matching size where it should have been")
     elif k == "jump":
         n = c.others(a, 40)
@@ -241,12 +241,15 @@ def residual(a, c: Around, partner=None, wx=None, imo_flips=False, wait_nm=None,
         n = c.others(a, 10)
         bad = partner and (partner["sanctioned"] or partner["shadow"] or partner["exposure"])
         if n >= 3: w -= 1.5; ease.append(f"{n} other ships met side by side within 10 NM, so this is a regular transfer or bunkering area")
-        if partner and 0 < partner["length"] < 120: w -= .5; ease.append(f"{partner['name']} is {partner['length']} m long, a usual size for a bunker or supply tanker")
+        if partner and 0 < partner["length"] < 50: w -= 1.5; ease.append(f"{partner['name']} is {partner['length']} m long, the size of a tug, pilot boat or supply boat")
+        elif partner and 0 < partner["length"] < 120: w -= 1; ease.append(f"{partner['name']} is {partner['length']} m long, a usual size for a bunker or supply tanker")
+        elif partner and 0 < length < 120: w -= 1.5; ease.append(f"This ship is {length} m long, a usual size for a tug, supply boat or bunker tanker serving larger ships")
         if bad: w += 2; odd.append(f"the other ship, {partner['name']}, is {'sanctioned' if partner['sanctioned'] else 'listed as shadow fleet' if partner['shadow'] else 'linked to a sanctioned party'}")
     elif k in ("cable", "loiter"):
         n, q = c.others(a, 15), c.at_anchor(a["lat"], a["lon"], a["mmsi"])
         if n >= CROWD: w -= 1; ease.append(f"{n} other ships slowed or waited within 15 NM, so this is a common waiting area")
         if q >= 3: w -= .5; ease.append(f"{q} ships are at anchor within 6 NM")
+        if k == "cable" and d.get("nav") == 3: w -= 1; ease.append("It reported restricted ability to manoeuvre, as cable, survey and dredging ships do at work")
         if k == "cable" and (d.get("distance_nm") or 0) > 1: w -= .5; ease.append(f"The charted cable is {d['distance_nm']} NM away")
     elif k == "identity":
         if a["title"].startswith("IMO number changed"):
@@ -282,6 +285,8 @@ class Ledger:
 
     def strength(self, key):
         n, k = self.net(key), len(self.kinds(key))
+        if key == "sanctions" and not self.kinds(key) - {"list", "unconfirmed list", "ownership"}: return "unsupported"        # being on a list, or owned by somebody who is, is a status: it does not show evasion
+        if key == "sanctions" and not self.kinds(key) - {"list", "unconfirmed list", "ownership", "identity"}: return "weak"              # and a new name is no more than a question
         if key == "ordinary": return "strong" if n >= 3 and k >= 3 else "moderate" if n >= 2 and k >= 2 else "weak" if n >= 1 else "unsupported"
         return next((s for s, w, need in STRENGTH if n >= w and k >= need), "unsupported")
 
@@ -299,23 +304,32 @@ def weigh(c: dict) -> dict:
     # records: listing and ownership
     li, reviewed = c["listing"], next((a for a in al if a["type"] in ("listed", "exposure") and a["disposition"] in ("benign", "false_positive")), None)
     tags = li["risk"].split(";") if li else []
-    sanctioned = shadow = False
+    sanctioned = shadow = renamed = False
     if li:
-        names = ", ".join(DSET.get(d, d.replace("_", " ")) for d in li["datasets"].split(";")[:4])
-        firm = li["match"] != "mmsi"
-        e = [L.cite(f"LIST-{li['id']}", "listing", None, f"{li['name']} on {names}. Matched on " + {"imo": "IMO number", "mmsi+name": "MMSI and name"}.get(li["match"], "MMSI only, unconfirmed"), "OpenSanctions", li["url"], "reported" if firm else "inferred")]
+        firm, recs, has, by = li["match"] in FIRM, li.get("records") or [li], {}, sanctioned_by(li["datasets"].split(";"))
+        for q in recs[:12]:
+            ls = and_list([list_name(d) for d in q["datasets"].split(";")])
+            i = L.cite(f"LIST-{q['id']}", "listing", None, f"{q['name'] or 'Unnamed'} on {ls}. Matched on {MATCH[li['match']]}", "OpenSanctions", q["url"], "reported" if firm else "inferred")
+            for g in q["risk"].split(";"): has.setdefault(g, []).append((i, ls))
+        e = [k for k in L.ev if k.startswith("LIST-")]
+        of, on = lambda g: list(dict.fromkeys(i for i, _ in has.get(g, ()))), lambda g: and_list(list(dict.fromkeys(ls for _, ls in has.get(g, ()))))
         if reviewed: benign.append({"text": f"An analyst marked the record match {reviewed['disposition'].replace('_', ' ')}, so it adds no weight here", "evidence": e})
-        elif "sanction" in tags or "mare.shadow" in tags:
-            sanctioned, shadow = firm and "sanction" in tags, firm and "mare.shadow" in tags
-            what = "sanctioned" if "sanction" in tags else "listed as part of the shadow fleet"
-            w = (4 if "sanction" in tags else 3) if firm else 1
-            text = f"The ship is {what} ({names})" + ("" if firm else ", but only the MMSI matches and those are reassigned")
-            find(w, text, e, what if firm else "possible match to a listed ship"); L.add("sanctions", w, text, e, "list" if firm else "unconfirmed list")
-            if firm and c["name"] and plain(c["name"]) not in {plain(n) for n in (li["name"], *(li.get("aliases") or "").split(";"))}:
-                t = f"The list knows this hull as {li['name']}, but it now broadcasts the name {c['name']}"; find(1.5, t, e + fix, f"now sails as {c['name']}, listed as {li['name']}")
-                L.add("identity", 1, t, e + fix, "name"); L.ease("identity", "Lists are often updated late, and ships are renamed when sold", e)
-        elif "poi" in tags and firm: find(1, f"The ship is a listed entity of interest ({names})", e, "listed entity of interest"); L.add("sanctions", 1, f"Listed entity of interest ({names})", e, "list")
-        if any(t in ("mare.detained", "reg.warn") for t in tags) and not (sanctioned or shadow): benign.append({"text": "It has a port-state detention or regulatory warning on record. That is about safety or paperwork, not covert behaviour", "evidence": e})
+        elif not firm:
+            what = "a sanctioned ship" if "sanction" in tags else "a ship listed as shadow fleet" if "mare.shadow" in tags else "a ship on a watch or detention list"
+            text = f"It sends the IMO number of {what}, {li['name']}, but its size, name and MMSI are different: most likely a wrong number typed in" if li["match"] == "imo?" else f"Its MMSI was once used by {what}, {li['name']}. MMSIs are reassigned, so this is probably another ship"
+            if "sanction" in tags or "mare.shadow" in tags: find(1, text, e, "possible match to a listed ship, unconfirmed"); L.add("sanctions", 1, text, e, "unconfirmed list")
+        else:
+            sanctioned, shadow = "sanction" in tags, "mare.shadow" in tags
+            if sanctioned: text = "The ship is sanctioned by " + (and_list(by) if by else on("sanction")); find(4, text, of("sanction"), "sanctioned"); L.add("sanctions", 4, text, of("sanction"), "list")
+            if shadow:
+                text = f"The ship is {'also ' if sanctioned else ''}listed as part of the shadow fleet ({on('mare.shadow')})" + ("" if sanctioned else ". That is a watch list entry, not a sanction"); w = 1 if sanctioned else 3
+                find(w, text, of("mare.shadow"), "listed as part of the shadow fleet"); L.add("sanctions", w, text, of("mare.shadow"), "list")
+            elif "poi" in tags and not sanctioned: text = f"The ship is listed as an entity of interest ({on('poi')}). That is a watch list entry, not a sanction"; find(1, text, of("poi"), "listed as an entity of interest"); L.add("sanctions", 1, text, of("poi"), "list")
+            if (sanctioned or shadow) and c["name"] and plain(c["name"]) not in {plain(n) for n in (li["name"], *(li.get("aliases") or "").split(";"))}:
+                renamed = True; t = f"The lists know this hull as {li['name']}. It now broadcasts the name {c['name']}, which none of them give"; find(1.5, t, e[:3] + fix, f"now sails as {c['name']}, listed as {li['name']}")
+                L.add("identity", 1, t, e[:3] + fix, "name"); L.ease("identity", "Lists are often updated late, and ships are renamed when sold", e[:3])
+            if safety := list(dict.fromkeys(of("mare.detained") + of("reg.warn"))): benign.append({"text": "It has a port-state detention or regulatory warning on record. That is about safety or paperwork, not covert behaviour. The list gives no date, so it may be years old", "evidence": safety})
+    if c["flag"] in WATCH_FLAGS: benign.append({"text": f"It flies the flag of {COUNTRY.get(c['flag'], c['flag'])}, which is on this tool's flag watch list. That raises the risk score but says nothing about this ship's conduct", "evidence": fix})
     x = c["exposure"]
     if x and not reviewed:
         e = [L.cite(f"OWN-{c['imo']}", "ownership", None, x["reason"] + (f" (path: {' > '.join(map(str, x['path']))})" if x.get("path") else ""), LISTS.get(x.get("source"), ("Ownership records",))[0], x.get("url"))]
@@ -325,13 +339,15 @@ def weigh(c: dict) -> dict:
 
     # behaviour: every alert, after context
     res, by, held, _imo, flips = {}, {}, waiting(c), *imo_changes(c["identity"])
+    halts = [(p["arrived"], p["left"], {"berth": "in port", "anchorage": "at anchor"}[p["kind"]] + (f" at {p['place']}" if p.get("place") else "")) for p in c["voyage"].get("calls") or [] if p.get("kind") in ("berth", "anchorage") and p["arrived"]]
     for a in al:
         i, d = f"AIS-{a['id']}", a["details"]
         after = f". It was silent for {d['gap_hours']:.1f} h in all and reappeared {d['moved_nm']:.0f} NM away" if a["type"] == "dark" and d.get("gap_hours") and d.get("moved_nm") is not None else ""
+        if a["type"] == "sts" and a["mmsi2"] == c["mmsi"]: a = a | {"title": re.sub(r"^Alongside .+? for (?=\d+ min)", f"Alongside {(c['partners'].get(a['mmsi']) or {}).get('name') or a['mmsi']} for ", a["title"])}      # stored from the other ship's side
         L.cite(i, a["type"], a["ts"], f"{ALERT_TYPES.get(a['type'], a['type'])}: {a['title']}{after}", "Automated alert on AIS" if a["type"] not in ("absent", "exposure") else "Automated alert", None, "inferred", lat=a["lat"], lon=a["lon"], alert=a["id"])
         other = c["partners"].get((a["mmsi2"] if a["mmsi"] == c["mmsi"] else a["mmsi"]) if a["mmsi2"] else None)
         if a["type"] not in W: continue
-        w, ease, odd = residual(a, c["around"], other, c["weather"].get(a["id"]), flips, held, [s["ts"] for s in c["space"] if s["result"] == "confirmed"])
+        w, ease, odd = residual(a, c["around"], other, c["weather"].get(a["id"]), flips, held, [s["ts"] for s in c["space"] if s["result"] == "confirmed"], c["length"], halts)
         res[a["id"]] = w; by.setdefault(a["type"], []).append((a, w, ease, odd, other))
         if ease: L.cite(f"CTX-{a['id']}", "context", a["ts"], ". ".join(ease), "Context check", None, "inferred", lat=a["lat"], lon=a["lon"])
         if ease and w < 1: benign.append({"text": f"{ALERT_TYPES[a['type']]} on {iso(a['ts'])}: {ease[0][0].lower() + ease[0][1:] if not ease[0].startswith('An ') and ' ' in ease[0] and not ease[0].split()[0].isupper() else ease[0]}", "evidence": [i, f"CTX-{a['id']}"]})
@@ -346,14 +362,14 @@ def weigh(c: dict) -> dict:
             text = f"{plural(len(rows), say[k])} not fully explained by context" + why(k) if k in ("dark", "cable") else plural(len(rows), say[k]) + why(k)
             lost = max((h for a, *_ in rows if k == "dark" and (h := unexplained(a["details"]) or 0) >= 4), default=0)
             find(tot[k], text, evs(k, .99) + ctx(k)[:2], f"AIS gap with about {lost:.0f} h unaccounted for" if lost else plural(len(rows), say[k]) if len(rows) > 1 else say[k])
+    listed_partner = any(o and (o["sanctioned"] or o["shadow"] or o["exposure"]) for *_, o in by.get("sts", ()))
     for k, keys in {"dark": ("sanctions", "smuggling"), "sts": ("transfer", "sanctions"), "jump": ("falsification",), "cable": ("cable",), "draught": ("transfer", "sanctions"), "absent": ("falsification", "sanctions"),
                     "deviation": ("sanctions", "smuggling"), "identity": ("identity",), "loiter": ("transfer", "smuggling")}.items():
         if not by.get(k): continue
         for key in keys:
             if key == "smuggling" and (c["type"] == "tanker" or c["length"] > 120): continue
-            if key == "sanctions" and not tainted and k != "sts" and tot[k] < 2: continue       # ordinary noise says nothing about sanctions
-            if key == "sanctions" and k == "sts" and not (tainted or any(o and (o["sanctioned"] or o["shadow"] or o["exposure"]) for *_, o in by[k])): continue
-            if tot[k] > 0: L.add(key, tot[k], f"{plural(len(evs(k)), say[k])}{why(k)}", evs(k), KIND[k])
+            if key == "sanctions" and not (tainted or listed_partner): continue       # without a record on either ship, nothing it did points at sanctions in particular
+            if tot[k] > 0: L.add(key, tot[k] * (.5 if key == "sanctions" and not tainted else 1), f"{plural(len(evs(k)), say[k])}{why(k)}", evs(k), KIND[k])
             for a, w, ease, *_ in by[k][:3]:
                 if ease: L.ease(key, ease[0], [f"CTX-{a['id']}"])
 
@@ -363,10 +379,12 @@ def weigh(c: dict) -> dict:
     if link:
         a, b = link[0]; e = [f"AIS-{a['id']}", f"AIS-{b['id']}"]
         t = f"Its draught changed within {abs(a['ts'] - b['ts']) / 3600:.0f} h of {'an AIS gap' if b['type'] == 'dark' else 'a meeting at sea'}, away from any port: consistent with moving cargo out of sight"
-        find(3, t, e, "cargo change next to a " + ("gap" if b["type"] == "dark" else "meeting")); L.add("transfer", 2, t, e, "cargo"); L.add("sanctions", 1, t, e, "cargo")
+        find(3, t, e, "cargo change next to a " + ("gap" if b["type"] == "dark" else "meeting")); L.add("transfer", 2, t, e, "cargo")
+        if b["type"] == "dark": L.add("transfer", 1, "It was silent around the time its draught changed", e[1:], "silence")
+        if tainted or listed_partner: L.add("sanctions", 1, t, e, "cargo")
     if m := near("sts", "dark", 48): L.add("transfer", 1.5, "It also went silent within two days of the meeting", [f"AIS-{m[0][1]['id']}"], "silence")
     concealed = [k for k in ("dark", "sts", "draught", "absent", "jump") if real.get(k)]
-    if tainted and concealed: L.add("sanctions", 1, "A ship with adverse records also shows behaviour that can hide trade", sum((evs(k, .99) for k in concealed), []), "correlation")
+    if tainted and concealed: L.add("sanctions", 1, "A ship on these lists, or tied to a party that is, also shows behaviour that can hide trade", sum((evs(k, .99) for k in concealed), []), "correlation")
 
     # interference or falsification
     crowd = max(((c["around"].others(a, 40), a) for a in al if a["type"] == "jump"), key=lambda y: y[0], default=(0, None))
@@ -384,7 +402,7 @@ def weigh(c: dict) -> dict:
     if sat.get("absent") and not real.get("absent"):
         w = min(3, 1.5 * len(sat["absent"])); t = f"{plural(len(sat['absent']), 'satellite image')} showed nothing at the reported position"
         find(w, t, sat["absent"][:4], "not seen by satellite where it reported"); L.add("falsification", w, t, sat["absent"][:4], "satellite")
-    if sat.get("absent") and tainted: L.add("falsification", 1, "It has adverse records, which gives a reason to hide", [k for k in L.ev if k.startswith(("LIST-", "OWN-"))], "list")
+    if sat.get("absent") and tainted: L.add("falsification", 1, "It is also on a sanctions or watch list, or tied to a party that is", [k for k in L.ev if k.startswith(("LIST-", "OWN-"))], "list")
 
     # identity
     ch = c["identity"]
@@ -397,19 +415,21 @@ def weigh(c: dict) -> dict:
     if rn := rename(ch):
         t = f"Renamed from {rn['old']} to {rn['new']}"; w = 1.5 if tainted else 1
         find(w, t, [f"ID-{rn['id']}"], "renamed"); L.add("identity", w, t, [f"ID-{rn['id']}"], "name"); L.ease("identity", "Ships are often renamed when sold or chartered", [f"ID-{rn['id']}"])
-        if tainted: L.add("sanctions", 1, t + " while under adverse records", [f"ID-{rn['id']}"], "identity")
+        if tainted: L.add("sanctions", 1, t + " while listed", [f"ID-{rn['id']}"], "identity")
     elif any(y["field"] == "name" for y in ch): benign.append({"text": "Name changes in its broadcasts look like radio errors, display text or two units sharing a number, not a renaming", "evidence": ids("name")})
+    alias = [y for y in c["twins"] if y["name"] and plain(y["name"]) != plain(c["name"])]
     if c["twins"]:
-        i = L.cite(f"TWIN-{c['imo']}", "identity", None, f"IMO {c['imo']} was also broadcast by MMSI {', '.join(map(str, c['twins'][:3]))} in the last 30 days", "AIS")
-        L.add("identity", 1, "Another MMSI used the same IMO number", [i], "twin"); L.ease("identity", "A change of flag gives a ship a new MMSI, which is legal and common", [i])
-    if tainted and L.net("identity") >= 1: L.add("identity", 1, "It has adverse records, which gives a reason to change identity", [k for k in L.ev if k.startswith(("LIST-", "OWN-"))], "list")
+        also = and_list([f"{y['name'] or 'an unnamed ship'} (MMSI {y['mmsi']})" for y in c["twins"][:3]])
+        i = L.cite(f"TWIN-{c['imo']}", "identity", None, f"IMO {c['imo']} was also broadcast by {also} in the last 30 days", "AIS")
+        L.add("identity", 1, "Another MMSI used the same IMO number" + (f" under the name {alias[0]['name']}" if alias else " and the same name"), [i], "twin"); L.ease("identity", "A change of flag gives a ship a new MMSI, and old names linger in unattended equipment" if alias else "A change of flag gives a ship a new MMSI, which is legal and common", [i])
+    if tainted and (_imo or rn): L.add("identity", 1, "It is also on a sanctions or watch list, or tied to a party that is", [k for k in L.ev if k.startswith(("LIST-", "OWN-"))], "list")
     if c["imo"] and not valid_imo(c["imo"]) and c["type"] in ("cargo", "tanker"): L.add("identity", .5, f"The IMO number it sends ({c['imo']}) fails its check digit", fix, "identity"); L.ease("identity", "Most invalid numbers are typing errors", fix)
 
     # cables
     cab = real.get("cable", [])
     if len(cab) > 1: L.add("cable", 1.5, f"It slowed over cable routes {len(cab)} separate times", evs("cable", .99), "repetition")
     if cab and near("cable", "dark", 24): L.add("cable", 1, "It went silent within a day of slowing there", evs("dark", .99), "silence")
-    if cab and tainted: L.add("cable", 1, "It has adverse records", [k for k in L.ev if k.startswith(("LIST-", "OWN-"))], "list")
+    if cab and tainted: L.add("cable", 1, "It is also on a sanctions or watch list, or tied to a party that is", [k for k in L.ev if k.startswith(("LIST-", "OWN-"))], "list")
     if cab and not real.get("dark"): L.add("cable", -.5, "It kept transmitting while slow, which is not how a ship hides an attack", evs("cable"), "position")
 
     # distress
@@ -429,16 +449,18 @@ def weigh(c: dict) -> dict:
     # voyage and ordinary trade
     calls, dest = sorted((p for p in c["voyage"].get("calls") or [] if p.get("kind", "berth") == "berth" and p.get("port")), key=lambda p: -(p["arrived"] or p["left"] or 0)), c["voyage"].get("destination")
     for n, p in enumerate(calls[:8]):
-        L.cite(f"CALL-{p['arrived'] or p['left'] or n}", "port", p["arrived"], f"{p['port']}: " + (f"arrived {iso(p['arrived'])}" if p["arrived"] else "arrival not seen") + (f", left {iso(p['left'])}" if p["left"] else "") + {"loaded": ", probably loaded", "unloaded": ", probably unloaded"}.get(p.get("action"), ""), "AIS track" if p.get("source") in (None, "track") else p["source"], None, "inferred", lat=p.get("lat"), lon=p.get("lon"))
+        L.cite(f"CALL-{p['arrived'] or p['left'] or n}", "port", p["arrived"], f"{p['port']}: " + (f"arrived {iso(p['arrived'])}" if p["arrived"] else "arrival not seen") + (f", left {iso(p['left'])}" if p["left"] else "") + {"loaded": ", probably loaded", "unloaded": ", probably unloaded"}.get(p.get("action"), "") + (". Positions were disturbed around that time, so this may be wrong" if p.get("doubt") else ""), "AIS track" if p.get("source") in (None, "track") else p["source"], None, "inferred", lat=p.get("lat"), lon=p.get("lon"))
     if calls: L.add("ordinary", 1, f"{plural(len(calls), 'port call')} recorded, most recently {calls[0]['port']}", [k for k in L.ev if k.startswith("CALL-")][:4], "voyage")
     if dest and dest.get("port"): L.add("ordinary", .5, f"It reports a destination that matches a real port ({dest['port']})", fix, "voyage")
     span = (c["track"][-1][0] - c["track"][0][0]) / 3600 if len(c["track"]) > 1 else 0
-    if span >= 24 and not real.get("dark"): L.add("ordinary", 1, f"Tracked for {span / 24:.1f} days without an unexplained gap", fix, "position")
-    if c["imo"] and valid_imo(c["imo"]) and not (_imo or rn): L.add("ordinary", 1, "Identity is consistent and the IMO number is valid", fix, "identity")
-    if not li and not x: L.add("ordinary", 1, "No sanctions or watch list record matches it", fix, "list")
-    elif tainted: L.add("ordinary", -2, "It has adverse records", [k for k in L.ev if k.startswith(("LIST-", "OWN-"))], "list")
+    holes = [(b[0] - a[0]) / 3600 for a, b in zip(c["track"], c["track"][1:]) if b[0] - a[0] > 2 * 3600]; quiet, heard = max(holes, default=0), span - sum(holes)
+    steady = heard >= 24 and quiet <= 12          # only then does "no gap" mean something
+    if steady and not real.get("dark"): L.add("ordinary", 1, f"Heard for {hours(heard)} in all over {hours(span)}, never silent for more than {hours(max(quiet, 2))}", fix, "position")
+    if c["imo"] and valid_imo(c["imo"]) and not (_imo or rn or renamed or alias): L.add("ordinary", 1, "The IMO number is valid and we have seen no change of identity", fix, "identity")
+    if not li and not x and c["imo"] and valid_imo(c["imo"]): L.add("ordinary", 1, "No sanctions or watch list record carries its IMO number", fix, "list")
+    elif tainted: L.add("ordinary", -1, "It is on a sanctions or watch list, or tied to a party that is", [k for k in L.ev if k.startswith(("LIST-", "OWN-"))], "list")
     if behave := sum(tot.get(k, 0) for k in ("dark", "sts", "draught", "absent", "jump", "cable") if real.get(k)): L.add("ordinary", -min(4, behave), "Some behaviour is not explained by context", sum((evs(k, .99) for k in real), [])[:6], "behaviour")
-    if tainted and not concealed and span >= 24: L.add("sanctions", -1, f"It transmitted openly for {span / 24:.1f} days with nothing that suggests hiding", fix, "position")
+    if tainted and not concealed and steady: L.add("sanctions", -1, f"It was heard regularly for {hours(span)}, with no gap or meeting that stands out", fix, "position")
     for n in c["news"][:5]: L.cite(f"NEWS-{n['id']}", "news", n["ts"], n["title"] + ("" if n.get("match") == "imo" else " (matched by name only, may be another ship)"), n["source"], n.get("url"), lat=n.get("lat"), lon=n.get("lon"))
     if c["news"]:
         firm = sum(n.get("match") == "imo" for n in c["news"])
@@ -450,27 +472,28 @@ def weigh(c: dict) -> dict:
     adverse = [k for k in TITLES if k not in ("ordinary", "jamming")]
     top = max(adverse, key=lambda k: (["unsupported", "weak", "moderate", "strong"].index(st[k]), L.net(k)))
     level = {"strong": 3, "moderate": 2, "weak": 1, "unsupported": 0}[st[top]]
-    if level == 0 and (sanctioned or shadow): level = 1
+    if level == 0 and (sanctioned or shadow or x and not reviewed and x["points"] >= 15): level = 1
+    if level == 0 and tot.get("dark", 0) >= 2.5: level = 1          # most of a day missing deserves a look, whatever the reason
     if level > 1 and top in ("sanctions", "identity") and not (concealed or _imo or rn): level = 1       # records alone are a status, not behaviour
     findings.sort(key=lambda f: -f[0])
-    gaps = blind(c, span, sat)
+    gaps = blind(c, span, sat, quiet)
     conf, conf_why = confidence(c, L, top, level, span, sat)
     name = c["name"] or f"MMSI {c['mmsi']}"
     lead = [f[3] for f in findings[:3]]
-    who = ("Sanctioned " if sanctioned else "Shadow fleet " if shadow else "") + who; who = who[0].upper() + who[1:]
+    who = ("Sanctioned " if sanctioned else "Shadow fleet listed " if shadow else "") + who; who = who[0].upper() + who[1:]
     rest = [s for s in lead if s not in ("sanctioned", "listed as part of the shadow fleet")]
     if level == 0: head = f"{who} with no sign of concern in the data we hold" if not rest else f"{who}: {rest[0]}, not enough to raise concern"
-    elif not rest: head = f"{who}, no evasive behaviour seen"
+    elif not rest: head = f"{who}, no evasive behaviour seen" if steady else f"{who}. Too little track to judge its behaviour"
     else: head = f"{who}: {', '.join(rest[:2])}"
     if level >= 2: head += f". Consistent with {TITLES[top].lower()}"
     ranked = sorted(TITLES, key=lambda k: (-["unsupported", "weak", "moderate", "strong"].index(st[k]), -L.net(k)))
     hyp = [{"key": k, "title": TITLES[k], "level": st[k], "support": cites(L.h[k]["for"]), "against": cites(L.h[k]["against"]), "explanation": explain(k, L, st[k]),
             "points_for": points(L.h[k]["for"]), "points_against": points(L.h[k]["against"])} for k in ranked if L.h[k]["for"] or k == "ordinary"]
     return {"mmsi": c["mmsi"], "name": c["name"], "generated": now, "headline": head, "level": LEVELS[level], "confidence": conf, "confidence_why": conf_why,
-            "summary": summary(c, name, who, level, st, top, findings, benign, conf), "hypotheses": hyp,
+            "summary": summary(c, name, who, level, st, top, findings, benign, conf, steady), "hypotheses": hyp,
             "findings": [{"text": t, "weight": "high" if w >= 3 else "medium" if w >= 1.5 else "low", "evidence": e} for w, t, e, _ in findings], "benign": benign[:10], "gaps": gaps,
             "actions": actions(c, st, top, level, real, sat, tainted), "evidence": sorted(L.ev.values(), key=lambda e: -(e["ts"] or 9e9)), "timeline": timeline(L.ev, now),
-            "score": round(level * 100 + max(L.net(top), 0) * 5 + 5 * sum(w for rows in real.values() for _, w, *_ in rows[:4]) + 4 * any(f[1].startswith("The list knows this hull as") for f in findings) + (2 * (c["type"] == "tanker") + min(3, len(li["datasets"].split(";"))) if tainted and li else 0), 1), "top": top}
+            "score": round(level * 100 + max(L.net(top), 0) * 5 + 5 * sum(w for rows in real.values() for _, w, *_ in rows[:4]) + 4 * renamed + (2 * (c["type"] == "tanker") + min(3, len(sanctioned_by(li["datasets"].split(";")))) if tainted and li else 0), 1), "top": top}
 
 
 def cites(rows): return list(dict.fromkeys(e for r in rows for e in r[2]))
@@ -479,8 +502,9 @@ def points(rows): return [{"text": r[1], "evidence": r[2]} for r in sorted(rows,
 
 def explain(k, L, s):
     n, kinds = len(L.h[k]["for"]), [KINDS[x] for x in KINDS if x in L.kinds(k)]
-    if k == "ordinary": return {"strong": "The records, identity and movements fit normal trade.", "moderate": "Mostly fits normal trade.", "weak": "Some signs of normal trade, but they do not settle it."}.get(s, "Normal trade is possible, but the points against it weigh more.")
+    if k == "ordinary": return {"strong": "The records, identity and movements fit normal operation.", "moderate": "Mostly fits normal operation.", "weak": "Some signs of normal operation, but they do not settle it."}.get(s, "Ordinary activity is possible, but we hold too little for it, or the points against weigh more.")
     if k == "jamming": return "Several ships in one area lost their true position at about the same time. That is an area problem and says nothing about this ship's intent."
+    if k == "sanctions" and s == "unsupported" and L.kinds(k): return "Rests on records alone. Being on a list, or tied to a party that is, is a status. Nothing we hold shows this ship evading sanctions."
     if s == "unsupported": return "Too little to support this. Shown because at least one observation touches it."
     base = f"Rests on {', '.join(kinds)}." if kinds else f"Rests on {plural(n, 'minor observation')}."
     return base + {"strong": " Independent sources point the same way.", "moderate": " More than one kind of source fits, but other explanations remain open.", "weak": " Thin: one kind of source, or context explains most of it."}[s]
@@ -489,32 +513,36 @@ def explain(k, L, s):
 def confidence(c, L, top, level, span, sat):
     """How far to trust the assessment, from how much we could see. Nothing here changes the level."""
     n, good, bad = 0, [], []
-    if c["imo"] and valid_imo(c["imo"]): n += 1; good.append("the IMO number identifies the hull")
+    if any(y["name"] and plain(y["name"]) != plain(c["name"]) for y in c["twins"]): bad.append("another ship sends the same IMO number under a different name")
+    elif c["imo"] and valid_imo(c["imo"]): n += 1; good.append("the IMO number identifies the hull")
     else: n -= 1; bad.append("there is no valid IMO number to tie records to the hull")
-    if span >= 48: n += 1; good.append(f"{span / 24:.0f} days of track are stored")
+    holes = sum(d for a, b in zip(c["track"], c["track"][1:]) if (d := b[0] - a[0]) > 7200) / 3600
+    if span >= 48 and holes > span / 2: bad.append("it was heard for less than half of the time tracked")
+    elif span >= 48: n += 1; good.append(f"track is stored for {span / 24:.0f} days")
     elif span < 6: n -= 1; bad.append("we hold almost no track")
     age = (c["now"] - c["ts"]) / 3600
-    if age > 24: n -= 1; bad.append(f"it was last heard {age / 24:.0f} days ago")
+    if age > 24: n -= 1; bad.append(f"it was last heard {hours(age)} ago")
     if sat.get("confirmed") or sat.get("absent"): n += 1; good.append("satellite images were checked")
     if level and len(L.kinds(top)) >= 3: n += 1; good.append("several independent kinds of source agree")
     elif level and len(L.kinds(top)) < 2 and "list" not in L.kinds(top): n -= 1; bad.append("it rests on one kind of source")
     if c["failed"]: n -= 1; bad.append(f"{plural(len(c['failed']), 'source')} did not answer")
-    if c["listing"] and c["listing"]["match"] == "mmsi": n -= 1; bad.append("the list match is unconfirmed")
+    if c["listing"] and c["listing"]["match"] not in FIRM: n -= 1; bad.append("the list match is unconfirmed")
     word = "high" if n >= 3 else "medium" if n >= 1 else "low"
     s = "; ".join(x for x in ("In favour: " + ", ".join(good) if good else "", "Against: " + ", ".join(bad) if bad else "") if x)
     return word, s + "."
 
 
-def blind(c, span, sat):
+def blind(c, span, sat, quiet=0):
     g = []
     label = {"space": "Satellite checks", "voyage": "Port calls and cargo", "links": "Ownership and network", "news": "News", "weather": "Weather at the time of events", "track": "Track history"}
     for k, why in c["failed"].items(): g.append(f"{label.get(k, k)}: the source {why}")
     if not c["space"]: g.append("Satellite: no image has been checked for this ship in the last 14 days")
     elif not (sat.get("confirmed") or sat.get("absent")): g.append("Satellite: images exist but gave no clear answer")
-    if not c["imo"] or not valid_imo(c["imo"]): g.append("Ownership: records are kept by IMO number and this ship broadcasts no valid one")
+    if not c["imo"] or not valid_imo(c["imo"]): g.append("Sanctions and ownership: records are kept by IMO number and this ship broadcasts no valid one, so finding none means little")
     if not c["tracked"]: g.append("Behaviour: the ship is outside the areas we analyse, so gaps, meetings and loitering are not monitored")
-    elif span < 48: g.append(f"History: only {span:.0f} hours of track are stored, too little to know its habits")
-    if not any(p.get("kind", "berth") == "berth" for p in c["voyage"].get("calls") or []) and "voyage" not in c["failed"]: g.append("Port calls: none recorded, so its last cargo and origin are unknown")
+    elif span < 48: g.append(f"History: {hours(span)} of track stored, too little to know its habits")
+    if quiet > 6: g.append(f"Track: it was not heard for up to {hours(quiet)} at a time. Reception is often to blame, but we do not know where it was then")
+    if c["type"] in ("cargo", "tanker") and not any(p.get("kind", "berth") == "berth" for p in c["voyage"].get("calls") or []) and "voyage" not in c["failed"]: g.append("Port calls: none recorded in the time we have tracked it, so its last cargo and origin are unknown")
     ev = [a for a in c["alerts"] if a["type"] in ("dark", "cable", "loiter")][:6]
     if ev and len(c["weather"]) < len(ev) and "weather" not in c["failed"]: g.append(f"Weather: not available for {len(ev) - len(c['weather'])} of {plural(len(ev), 'event')}, so a storm cannot be ruled out as the cause")
     if any(a["type"] == "dark" and not a["ended"] for a in c["alerts"]): g.append("AIS gap: we have not seen where the ship was during the gap that is still open")
@@ -528,7 +556,8 @@ def actions(c, st, top, level, real, sat, tainted):
     if (real.get("jump") or real.get("dark") or sat.get("absent")) and level: a.append("Run a satellite check on the next pass, to test whether the ship is where it reports")
     if real.get("sts") or real.get("draught"): a.append("Identify the other ship in the meeting and compare both draughts before and after")
     if real.get("dark"): a.append("Search the area around the gap for ships that slowed or went silent at the same time")
-    if tainted: a.append("Read the source record for the listing and check that it is still in force and refers to this hull")
+    if tainted: a.append("Read the source records and check that they are still in force and refer to this ship")
+    if c["listing"] and c["listing"]["match"] == "imo?": a.append("Ask the ship or its registry for its real IMO number, then repeat the assessment")
     if st["identity"] in ("moderate", "strong"): a.append("Confirm name, flag and IMO number against the IMO ship database (GISIS)")
     if st["cable"] in ("moderate", "strong"): a.append("Ask the cable operator whether a fault was logged at that time, and review the track for signs of a dragged anchor")
     if level >= 2: a.append("Put the ship on the watchlist, to be told when it moves or goes silent again")
@@ -537,15 +566,15 @@ def actions(c, st, top, level, real, sat, tainted):
     return a or ["No action needed. Assess again if a new alert appears"]
 
 
-def summary(c, name, who, level, st, top, findings, benign, conf):
+def summary(c, name, who, level, st, top, findings, benign, conf, steady):
     where = f", last heard {c['port'][1]:.0f} NM from {c['port'][0]} at {iso(c['ts'])}" if c["port"] else ""
     size = f" of {c['length']} m" if c["length"] else ""
-    s = [f"{name} is a {who[0].lower() + who[1:]}{size}{where}."]
+    s = [f"{name} is a {re.sub('^(sanctioned|shadow fleet listed) ', '', who[0].lower() + who[1:])}{size}{where}."]
     s[0] = re.sub(r"\ba (?=[aeiou])", "an ", s[0], count=1)
-    main = [re.sub(r"^The ship is (?:sanctioned|listed as part of the shadow fleet) \((.+)\)$", r"The listing comes from: \1", f[1]) for f in findings if f[0] >= 1][:3]
+    main = [f[1] for f in findings if f[0] >= 1][:3]
     if main: s.append(". ".join(x[0].upper() + x[1:] for x in main) + ".")
-    if level == 0: s.append("Nothing we hold suggests more than ordinary activity.")
-    elif level == 1 and (c["listing"] or c["exposure"]) and not any(st[k] in ("moderate", "strong") for k in st if k not in ("ordinary", "jamming")): s.append("The records deserve attention, but its recent behaviour does not add to them." if not any(f[0] >= 1 and "AIS gap" in f[1] for f in findings) else "The records deserve attention. Its behaviour adds little on its own.")
+    if level == 0: s.append("That is not enough to raise concern." if main else "Nothing we hold suggests more than ordinary activity.")
+    elif level == 1 and (c["listing"] or c["exposure"]) and not any(st[k] in ("moderate", "strong") for k in st if k not in ("ordinary", "jamming")): s.append(("The records deserve attention, but its recent behaviour does not add to them." if steady else "The records deserve attention. We hold too little track to judge its behaviour.") if not any(f[0] >= 1 and "AIS gap" in f[1] for f in findings) else "The records deserve attention. Its behaviour adds little on its own.")
     elif level >= 2: s.append(f"Taken together this is consistent with {TITLES[top].lower()}. It is not proof.")
     else: s.append("This is worth a look, but ordinary explanations remain likely.")
     if benign and level: s.append(f"{plural(len(benign), 'other observation')} {'was' if len(benign) == 1 else 'were'} set aside as ordinary or not verifiable.")
@@ -586,7 +615,7 @@ def candidates(ctx: Around) -> list[tuple]:
         if v.lat is None or v.ts < now - settings.live_hours * 3600: continue
         p = sum(stack(ws) for ws in ev.get(v.mmsi, {}).values())
         if v.listing:
-            m = fleet.match(v); t = m["risk"].split(";") if m and m["match"] != "mmsi" else []
+            m = fleet.match(v); t = m["risk"].split(";") if m and m["match"] in FIRM else []
             p += 4 if "sanction" in t else 3 if "mare.shadow" in t else 0
         x = fleet.exposure.get(v.imo) if v.imo else None
         if x: p += x["points"] / 10

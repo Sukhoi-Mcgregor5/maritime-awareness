@@ -205,6 +205,66 @@ def test_only_berths_are_port_calls():
     assert said("offshore") and said("anchorage") and said("meeting") and not said("berth")
 
 
+# ------------------------------------------------------------------ what an experienced analyst would say about eight situations
+FAR = [[NOW - h * 3600, 40.0, -30.0 - h * .2, 11.0] for h in range(72, 0, -1)]
+SCENES = {
+    "goes dark, then floats deeper, after meeting a sanctioned tanker": ("critical", "transfer", dict(alerts=[gap(), alert(2, "sts", ago=30, other=2), alert(3, "draught", ago=10)], partners=partner(sanctioned=True))),
+    "goes dark, then floats deeper, partner unknown": ("suspicious", "transfer", dict(alerts=[gap(), alert(3, "draught", ago=10)])),
+    "false position, twice missing on radar": ("suspicious", "falsification", dict(alerts=[alert(1, "jump", **{"from": [40, -30], "to": [42, -28]})], space=[sat("absent"), sat("absent", 2)])),
+    "one of many ships jammed": ("routine", None, dict(alerts=[alert(1, "jump", **{"from": [40, -30], "to": [42, -28]})], crowd=[alert(50 + i, "jump", mmsi=50 + i, **{"from": [40, -30], "to": [42, -28]}) for i in range(5)])),
+    "drifting in a storm": ("routine", None, dict(alerts=[alert(4, "cable"), alert(5, "loiter"), alert(6, "dark", gap_hours=5.0, moved_nm=20.0, sog=6.0)], weather={i: (48, 7.0) for i in (4, 5, 6)})),
+    "ordinary bunkering": ("routine", None, dict(alerts=[alert(2, "sts", other=2)], partners=partner(length=100))),
+    "taking a pilot": ("routine", None, dict(alerts=[alert(2, "sts", other=2)], partners=partner(length=17))),
+    "bunker tanker on her rounds": ("routine", None, dict(length=90, alerts=[alert(2, "sts", other=2), alert(3, "sts", other=2, ago=40)], partners=partner())),
+    "cable ship at work": ("routine", None, dict(type="service", length=130, alerts=[alert(i, "cable", ago=12 * i, nav=3) for i in range(1, 5)])),
+    "cargo ship slow over cables again and again, then silent": ("suspicious", "cable", dict(type="cargo", alerts=[alert(i, "cable", ago=20 * i) for i in range(1, 4)] + [gap(9, ago=22, gap_hours=20.0)])),
+    "sanctioned tanker sailing in plain sight": ("notable", None, dict(listing=SANCTION)),
+    "sanctioned tanker lost where everybody is lost": ("notable", None, dict(listing=SANCTION, alerts=[gap(gap_hours=6.0, moved_nm=60.0, sog=11.0)], crowd=[alert(100 + i, "dark", mmsi=100 + i, lat=40.1) for i in range(8)])),
+    "sanctioned tanker with most of a day missing": ("suspicious", "sanctions", dict(listing=SANCTION, alerts=[gap()])),
+}
+
+
+@pytest.mark.parametrize("scene", SCENES)
+def test_scenes(scene):
+    level, top, k = SCENES[scene]
+    r = A.weigh(case(**k))
+    assert r["level"] == level and (top is None or r["top"] == top), (r["level"], r["top"], r["headline"])
+
+
+def test_each_authority_is_named_and_linked():
+    recs = [{"id": "gb-1", "name": "OLD NAME", "risk": "sanction", "datasets": "gb_fcdo_sanctions", "url": "https://e.org/gb-1"}, {"id": "eu-1", "name": "OLD NAME", "risk": "sanction", "datasets": "eu_journal_sanctions", "url": "https://e.org/eu-1"},
+            {"id": "ua-1", "name": "TEST", "risk": "mare.shadow;poi", "datasets": "ua_war_sanctions", "url": "https://e.org/ua-1"}]
+    li = recs[0] | {"risk": "sanction;mare.shadow;poi", "datasets": "gb_fcdo_sanctions;eu_journal_sanctions;ua_war_sanctions", "aliases": "TEST", "match": "imo", "imo": IMO, "records": recs}
+    r = A.weigh(case(listing=li)); by = {e["id"]: e for e in r["evidence"]}
+    assert r["findings"][0]["text"] == "The ship is sanctioned by the United Kingdom and the European Union" and r["findings"][0]["evidence"] == ["LIST-gb-1", "LIST-eu-1"]
+    assert by["LIST-ua-1"]["url"] == "https://e.org/ua-1" and "Ukraine" not in r["findings"][0]["text"]
+    assert not any("none of them give" in f["text"] for f in r["findings"])            # one list does know the present name
+    for tags, sets in (("mare.shadow;poi", "ua_war_sanctions"), ("poi", "ua_war_sanctions"), ("mare.detained", "paris_mou_banned")):
+        r = A.weigh(case(listing=recs[2] | {"risk": tags, "datasets": sets, "match": "imo", "imo": IMO, "aliases": "", "records": [recs[2] | {"risk": tags, "datasets": sets}]}))
+        assert "is sanctioned" not in json.dumps(r) and not r["headline"].startswith("Sanctioned")
+
+
+def test_a_small_boat_with_a_tankers_number_is_not_called_sanctioned():
+    r = A.weigh(case(listing=SANCTION | {"match": "imo?", "name": "BIG TANKER"}, length=14, type="pleasure"))
+    assert r["level"] == "routine" and r["confidence"] != "high" and "wrong number" in r["findings"][0]["text"] and hyp(r, "sanctions")["level"] == "unsupported"
+
+
+def test_risk_points_of_uncertain_matches():
+    from detection import risk
+    v = Vessel(563016040); v.length, v.type, v.imo = 14, 7, IMO
+    li = SANCTION | {"risk": "sanction;mare.shadow;poi"}
+    points = lambda m: risk.score(v, li | {"match": m})[0]
+    assert points("imo?") == 10 and points("mmsi") == 35 and points("imo") == 100          # 35 makes a silence urgent; a mistyped number must not
+    assert len(risk.score(v, li | {"match": "imo"})[1]) == 2                              # shadow fleet and entity of interest are one entry
+
+
+def test_silence_is_not_called_openness():
+    t = [p for p in FAR if not 10 < (NOW - p[0]) / 3600 < 60]
+    r = A.weigh(case(listing=SANCTION, track=t)); said = json.dumps(r)
+    assert "heard regularly" not in said and "no evasive behaviour" not in said and any("not heard for up to 2.1 days" in g for g in r["gaps"])
+    assert "heard regularly" in json.dumps(A.weigh(case(listing=SANCTION)))
+
+
 # ------------------------------------------------------------------ analyst
 class Stream:
     def __init__(self, text, calls=()): self.text, self.calls = text, calls
@@ -258,3 +318,25 @@ def test_every_tool_answers_without_network(ship, monkeypatch):
     assert an.run_tool("news", {"lat": 1, "lon": 1})["untrusted_external_text"][0]["id"] == "NEWS-7"
     for n, a in (("network", {"mmsi": ship.mmsi}), ("voyage_and_cargo", {"mmsi": ship.mmsi}), ("satellite_evidence", {"mmsi": ship.mmsi}), ("board", {}), ("weather", {"lat": 1, "lon": 1})): json.dumps(an.run_tool(n, a), default=str)
     assert {t["name"] for t in an.TOOLS} == set(an.STATUS)
+
+
+def test_analyst_rows_separate_sanctions_from_watch_lists(ship):
+    from ontology.entities import merge_listings, ship_name
+    assert ship_name('IMO 9333785 ("SEADAR")') == "SEADAR" and ship_name("APUS") == "APUS"
+    row = lambda i, tags, ds, name="BAD SHIP": {"id": i, "name": name, "imo": IMO, "mmsi": 0, "risk": tags, "datasets": ds, "flag": "", "url": "https://e.org/" + i, "aliases": ""}
+    m = merge_listings([row("a", "mare.shadow;poi", "ua_war_sanctions", "NEW NAME"), row("b", "sanction", "gb_fcdo_sanctions", f'IMO {IMO} ("OLD")')])
+    assert len(m) == 1 and m[0]["name"] == "OLD" and "NEW NAME" in m[0]["aliases"] and len(m[0]["records"]) == 2 and merge_listings(m)[0]["risk"] == m[0]["risk"]
+    fleet.set_listings([row("a", "mare.shadow;poi", "ua_war_sanctions")]); r = an.ship_row(ship)
+    assert "sanctioned_by" not in r and "listed" not in r and r["on_watch_or_detention_lists_not_sanctions"] == ["Ukraine war sanctions portal"]
+    fleet.set_listings([row("b", "sanction", "gb_fcdo_sanctions")]); assert an.ship_row(ship)["sanctioned_by"] == ["the United Kingdom"]
+
+
+def test_analyst_leaves_private_people_out_and_flags_invented_evidence(web, ship, monkeypatch):
+    c, sent, script = web
+    node = lambda i, kind, topics=(): {"id": i, "name": i, "kind": kind, "country": "", "topics": list(topics), "url": None, "mmsi": None}
+    edge = lambda a: {"a": a, "b": "v", "kind": "other", "role": "Captain", "source": "ua_war_sanctions", "start": "", "end": ""}
+    monkeypatch.setattr(an.links, "graph", lambda m, d: {"nodes": [node("v", "vessel"), node("A CAPTAIN", "person"), node("A LISTED OWNER", "person", ["sanction"])], "edges": [edge("A CAPTAIN"), edge("A LISTED OWNER")]})
+    said = json.dumps(an.run_tool("network", {"mmsi": ship.mmsi}))
+    assert "A CAPTAIN" not in said and "A LISTED OWNER" in said
+    script += [Stream("It went dark [AIS-441].")]
+    assert "AIS-441 did not appear" in c.post("/analyst", json={"messages": [{"role": "user", "content": "x"}]}).text

@@ -185,6 +185,18 @@ def shapes(v) -> list[tuple[str, float, list, dict]]:
     return [(k, p, why, ships.hull(k, v.length, v.beam, v.draught or 0)) for k, p, why in ships.kinds(v.type, v.length, v.beam, v.draught or 0, v.sog or 0, v.name)]
 
 
+def sane(pts) -> list:
+    """A track without positions no merchant ship could have reached (over 40 kn): GPS interference throws ships hundreds of miles and back."""
+    if len(pts) < 3: return pts
+    ok = lambda a, b: nm(a[1], a[2], b[1], b[2]) <= 40 * max(b[0] - a[0], 120) / HOUR + .5
+    runs = [[pts[0]]]
+    for p in pts[1:]:
+        home = next((x for x in runs if ok(x[-1], p)), None)          # back to where it was before the jump, or a new place
+        if home is None: runs.append([p])
+        else: home.append(p)
+    return max(runs, key=len)
+
+
 def stops_of(mmsi, since=0) -> list[dict]:
     """Stored stops plus the one in progress, with short interruptions at the same place joined."""
     rows = db.read("SELECT * FROM stops WHERE mmsi=? AND left>? ORDER BY arrived", (mmsi, since))
@@ -205,6 +217,7 @@ def calls_of(v, days=400) -> tuple[list[dict], list[list]]:
     at = lambda t: next((r["value"] for r in reversed(log_) if r["ts"] <= t), None)
     stops, big = stops_of(v.mmsi, int(time.time()) - days * 86400), max(.3, .03 * (v.length * .05))
     met = db.read("SELECT ts,mmsi,mmsi2,details,ended FROM alerts WHERE type='sts' AND (mmsi=? OR mmsi2=?) AND coalesce(disposition,'')!='false_positive'", (v.mmsi, v.mmsi))
+    jumped = [r["ts"] for r in db.read("SELECT ts FROM alerts WHERE type='jump' AND mmsi=?", (v.mmsi,))]
     out = []
     for i, s in enumerate(stops):
         end = s["left"]
@@ -216,11 +229,11 @@ def calls_of(v, days=400) -> tuple[list[dict], list[list]]:
         pair = next((a for a in met if s["arrived"] - HOUR < a["ts"] < (end or 1e12) + HOUR), None)
         if pair and kind != "berth": kind = "meeting"
         where = s["port"] or "Open sea"
-        name = {"berth": where, "anchorage": f"Anchorage off {where}", "offshore": f"Stopped at sea{f', near {where}' if s['port'] else ''}", "meeting": f"Alongside another ship{f', off {where}' if s['port'] else ' at sea'}"}[kind]
+        name = {"berth": where, "anchorage": f"Anchorage off {where}", "offshore": f"Stopped at sea{f', near {where}' if s['port'] else ''}", "meeting": f"Stopped, with another ship alongside for part of it{f', off {where}' if s['port'] else ' at sea'}"}[kind]
         out.append({"port": name, "lat": s["lat"], "lon": s["lon"], "arrived": s["arrived"], "left": end, "draught_in": d_in, "draught_out": d_out, "action": action, "source": "track", "kind": kind, "code": s["code"], "place": s["port"],
-                    "other": (pair["mmsi2"] if pair["mmsi"] == v.mmsi else pair["mmsi"]) if pair else None, "gap_h": round(s["gap"] / HOUR, 1), "moves": s.get("moves", 0),
+                    "other": (pair["mmsi2"] if pair["mmsi"] == v.mmsi else pair["mmsi"]) if pair else None, "gap_h": round(s["gap"] / HOUR, 1), "doubt": (doubt := any(s["arrived"] - 12 * HOUR < t < (end or 1e12) + 12 * HOUR for t in jumped)), "moves": s.get("moves", 0),
                     "why": f"Stayed within half a mile for {((end or s['seen']) - s['arrived']) / HOUR:.0f} h" + (", hardly moving, as a moored ship does" if kind == "berth" else "")
-                           + (f". Not heard for {s['gap'] / HOUR:.0f} h of that" if s["gap"] > 6 * HOUR else "")})
+                           + (f". Not heard for {s['gap'] / HOUR:.0f} h of that" if s["gap"] > 6 * HOUR else "") + (". Its positions jumped within 12 h of this stop, probably from GPS interference, so the place may be wrong" if doubt else "")})
     return out, [[r["ts"], r["value"]] for r in log_]
 
 
@@ -246,6 +259,7 @@ def facts_of(v, calls) -> tuple[list[dict], dict | None]:
     if v.type not in (1, 2): return [fact("type", "Ship", "Kind of ship", TYPES[v.type].capitalize(), basis="reported", why="Cargo, fuel and crew estimates cover cargo ships and tankers only.")] + unknown, None
     if ships.inland(v.type, v.imo, v.length, v.beam, v.draught, flag_of(v.mmsi)):
         return [fact("type", "Ship", "Kind of ship", "River barge", basis="inferred", why="No IMO number, a river state's flag and a hull that fits inland locks. Sea-ship formulas do not apply, so no weights are estimated.")] + unknown, None
+    if work := ships.work_boat(v.name, v.dest, v.length): return [fact("type", "Ship", "Kind of ship", "Work vessel, probably", basis="inferred", confidence="low", why=f"AIS says {TYPES[v.type]}, but {work}. Cargo-ship formulas do not fit such vessels, so no weights are estimated.")] + unknown, None
     opts = shapes(v)
     if not opts: return [fact("type", "Ship", "Kind of ship", TYPES[v.type].capitalize(), basis="reported", why="The ship has not broadcast a usable length and beam, so nothing can be estimated from its size.")] + unknown, None
     kind, p, why, h = opts[0]
@@ -253,30 +267,31 @@ def facts_of(v, calls) -> tuple[list[dict], dict | None]:
     pool = [o for o in opts if o[1] >= .25] or opts[:1]
     span = lambda f: (lambda xs: (min(x[0] for x in xs), xs[0][1], max(x[2] for x in xs)))([f(o[3]) for o in pool])
     dw, disp, dwt = span(lambda h: h["deadweight"]), span(lambda h: h["displacement"]), h["deadweight"][1]
-    band = "high" if p >= .85 and v.length >= 120 else "medium" if sure else "low"
-    out = [fact("type", "Ship", "Kind of ship", ships.KIND[kind] if sure else f"{TYPES[v.type].capitalize()} ship, kind unclear", basis="inferred", confidence=band,
+    band = "low" if v.length / v.beam > 9 else "high" if p >= .85 and v.length >= 120 else "medium" if sure else "low"
+    out = [fact("type", "Ship", "Kind of ship", ships.KIND[kind] if sure else ("Tanker" if v.type == 2 else "Cargo ship") + ", kind unclear", basis="inferred", confidence=band,
                 why=f"AIS only says {TYPES[v.type]}. " + (". ".join(why) + "." if why else "Judged from length, beam and draught."), options=[{"label": ships.KIND[k], "share": q} for k, q, _, _ in opts]),
-           fact("size", "Ship", "Size class", first_up(ships.size_name(kind, dwt)) if sure else "Unclear", basis="inferred", confidence=band, why="Named after the estimated deadweight."),
-           fact("deadweight", "Ship", "Most it can carry (deadweight)", tidy(dw[1]), tidy(dw[0]), tidy(dw[2]), "tonnes", confidence="medium" if sure else "low", why=f"From {v.length:g} m length and {v.beam:g} m beam, using published dimensions of similar ships. Includes fuel, water and stores."),
-           fact("displacement", "Ship", "Weight of the ship when full", tidy(disp[1]), tidy(disp[0]), tidy(disp[2]), "tonnes", confidence="medium" if sure else "low", why=f"Hull volume at {h['draught'][1]:.1f} m draught and a fullness of {h['cb']:.2f}, in sea water.")]
+           fact("size", "Ship", "Size class", first_up(ships.size_name(kind, dwt)) if sure else "Unclear", basis="inferred", confidence=band, why="Named after the estimated deadweight." if sure else "The kind of ship is unclear, and size names differ by kind."),
+           fact("deadweight", "Ship", "Most it can carry (deadweight)", tidy(dw[1]), tidy(dw[0]), tidy(dw[2]), "tonnes", confidence="medium" if sure and band != "low" else "low", why=f"From {v.length:g} m length and {v.beam:g} m beam, using published dimensions of similar ships. Includes fuel, water and stores." + (" This hull is unusually long and narrow, like a river-sea ship, so the figures fit it badly." if band == "low" and v.length / v.beam > 9 else "")),
+           fact("displacement", "Ship", "Weight of the ship when full", tidy(disp[1]), tidy(disp[0]), tidy(disp[2]), "tonnes", confidence="medium" if sure else "low", why=f"The water the hull would push aside at {h['draught'][1]:.1f} m draught with a fullness (block coefficient) of {h['cb']:.2f}.")]
     T, state = v.draught or 0, None
     drawing = {"length": v.length, "beam": v.beam, "draught": T or None, "design": [round(x, 1) for x in h["draught"]], "kind": kind if sure else "bulk" if v.type == 1 else "tanker"}
-    if not T or T < .2 * h["draught"][1]:
-        out += [fact("loading", "Cargo", "Loading", "Unknown", basis="unknown", why="No usable draught has been broadcast." if not T else f"The reported draught of {T:g} m is too small for a ship this size.")]
+    if not T or T < .2 * h["draught"][1] or T > 1.6 * h["typical"]:
+        out += [fact("loading", "Cargo", "Loading", "Unknown", basis="unknown", why="No usable draught has been broadcast." if not T else f"The reported draught of {T:g} m does not fit a ship this size.")]
     else:
         ld = [ships.load(o[3], v.length, T) for o in pool]
         state = ld[0]["state"]
         word = {"laden": "Laden", "part": "Part laden", "ballast": "In ballast (empty)", "light": "Lightly loaded"}[state]
-        drawing |= {"state": state, "ballast": round(ships.band(kind, v.length)[0] * h["draught"][1], 1)}
+        drawing |= {"state": state, "ballast": round(sum(ships.empty(h, v.length)) / 2, 1)}
+        shallow, deep = ships.empty(h, v.length)
         agree = len({x["state"] for x in ld}) == 1
         old = time.time() - v.static_ts > 2 * 86400
-        out.append(fact("loading", "Cargo", "Loading", word, basis="inferred", confidence="high" if agree and sure and (state == "laden" or state == "ballast" and T < .5 * h["draught"][1]) and not old else "medium" if agree and not old else "low",
-                        why=f"The crew reports a draught of {T:g} m. A full ship this size draws about {h['draught'][0]:.1f} to {h['draught'][2]:.1f} m. Crews set the draught by hand and sometimes forget to change it."))
+        out.append(fact("loading", "Cargo", "Loading", word, basis="inferred", confidence="high" if agree and sure and (state == "laden" and T > .97 * h["draught"][1] or state == "ballast" and shallow <= T <= deep) and not old else "medium" if agree and not old and T >= .85 * shallow else "low",
+                        why=f"The crew reports a draught of {T:g} m. A full ship this size draws about {h['draught'][0]:.1f} to {h['draught'][2]:.1f} m" + (f" and an empty one about {shallow:.1f} to {deep:.1f} m" if kind not in ("container", "vehicle") else "") + (f". That is less than a ship this size needs to keep its propeller under water, so the figure is probably wrong" if T < .85 * shallow else "") + ". Crews set the draught by hand and sometimes forget to change it."))
         lo, mid, hi = min(x["cargo"][0] for x in ld), ld[0]["cargo"][1], max(x["cargo"][2] for x in ld)
         out.append(fact("cargo_weight", "Cargo", "Cargo on board", tidy(mid), tidy(lo), tidy(hi), "tonnes", confidence="low" if not sure or state in ("light", "part") else "medium", scale=tidy(dw[2]),
                         why="Weight of water the hull pushes aside at this draught, less the empty ship, fuel, water and stores" + (". The low end allows for ballast water still on board." if state in ("part", "light") else ".")
                             + (" At this draught a ship normally carries only ballast water." if state == "ballast" else "")))
-    out.append(cargo_kind(v, kind if sure else None, opts, dwt, state, calls))
+    out.append(cargo_kind(v, kind if sure else None, opts, dwt, state, calls, "medium" if state and out[-2]["confidence"] == "high" else "low" if not state or out[-2]["confidence"] == "low" else "medium"))
     if code := (remote(v.mmsi) or {}).get("code"):
         cat = code % 10 if code // 10 in (7, 8) else 0
         if 1 <= cat <= 4: out.append(fact("hazard", "Cargo", "Declared as dangerous cargo", f"Category {'XYZ'[cat - 1] if cat < 4 else 'OS'}", basis="reported", confidence="medium", why="The AIS ship type marks dangerous goods, harmful substances or marine pollutants. X is the most harmful, OS the least. Crews set it by hand."))
@@ -288,9 +303,9 @@ def facts_of(v, calls) -> tuple[list[dict], dict | None]:
     return out + unknown, drawing
 
 
-def cargo_kind(v, kind, opts, dwt, state, calls):
+def cargo_kind(v, kind, opts, dwt, state, calls, trust="medium"):
     """Ranked guesses at what is on board, each with its reasons. Never stated as fact."""
-    if state == "ballast": return fact("cargo_kind", "Cargo", "Likely cargo", "Probably none", basis="inferred", confidence="medium", why="The draught matches a ship sailing empty, with ballast water only.", options=[])
+    if state == "ballast": return fact("cargo_kind", "Cargo", "Likely cargo", "Probably none", basis="inferred", confidence=trust, why="The draught matches a ship sailing empty, with ballast water only.", options=[])
     score, why = Counter(), {}
 
     def add(label, points, reason): score[label] += points; why.setdefault(label, []).append(reason)
@@ -327,7 +342,7 @@ def fuel(v, h, kind, T, calls, confidence, pool):
         return out + [fact("used", "Fuel", "Used since the last port", "In port", basis="inferred", confidence="medium", why=f"At a berth in {last['place']} now.")]
     now = time.time()
     since = max(last["left"] if last else 0, now - settings.track_days * 86400)
-    pts = fleet.track(v.mmsi, since, now)
+    raw = fleet.track(v.mmsi, since, now); pts = sane(raw)
     if len(pts) < 5: return out + [fact("used", "Fuel", "Used since the last port", "Unknown", basis="unknown", why="Too few positions have been stored to add up a voyage.")]
     total, miles, silent = [0, 0, 0], 0.0, 0
     for a, c in zip(pts, pts[1:]):
@@ -340,7 +355,7 @@ def fuel(v, h, kind, T, calls, confidence, pool):
     span = f"{miles:,.0f} NM in {(pts[-1][0] - pts[0][0]) / 86400:.1f} days, {start}"
     label = "Used since the last port" if last else "Used while tracked"
     ef = ships.CO2["lng" if gas else "oil"]
-    more = f" No positions for {silent / HOUR:.0f} h of that; a straight line was assumed." if silent else ""
+    more = (f" {len(raw) - len(pts)} positions it could not have reached were left out." if len(raw) > len(pts) else "") + (f" No positions for {silent / HOUR:.0f} h of that; a straight line was assumed." if silent else "")
     return out + [fact("used", "Fuel", label, tidy(total[1]), tidy(total[0]), tidy(total[2]), "tonnes", confidence="low" if silent or not last else confidence, why=f"Daily burn added up along the track: {span}.{more}"),
                   fact("co2", "Fuel", "CO2 from that fuel", tidy(total[1] * ef), tidy(total[0] * ef), tidy(total[2] * ef), "tonnes", confidence="low" if silent or not last else confidence, why=f"{ef} t of CO2 per tonne of {'LNG' if gas else 'fuel oil'} (IMO).")]
 
@@ -375,10 +390,12 @@ def destination(v, calls) -> dict | None:
     p, said = d["port"], eta_time(v.eta, now)
     out = {"raw": v.dest, "port": p and p.name, "code": p and p.code, "lat": p and p.lat, "lon": p and p.lon, "kind": d["kind"], "confidence": d["confidence"], "origin": d["origin"], "distance_nm": None, "eta_reported": said,
            "eta_estimated": None, "eta_low": None, "eta_high": None, "speed": None, "progress": None, "via": [], "path": [], "arrived": False, "basis": None, "note": d["note"]}
-    if said and said < now - 86400: out["eta_stale"] = True
+    if said and (said < now - 86400 or said > now + 60 * 86400): out["eta_stale"] = True          # AIS sends no year: months ahead is an old date, not a plan
     if not p or v.lat is None or d["confidence"] == "low": return out
     direct = nm(v.lat, v.lon, p.lat, p.lon)
-    if direct < 15 and (v.sog or 0) < 3:
+    if direct < 30 and calls and calls[-1]["kind"] == "berth" and not calls[-1]["left"]: return out | {"arrived": True, "distance_nm": round(direct), "progress": 1, "note": f"At a berth in {calls[-1]['place']}, in or next to its destination"}
+    if (direct < 15 or direct < 30 and v.nav == 5) and (v.sog or 0) < 3:
+        out.pop("eta_stale", None)
         return out | {"arrived": True, "distance_nm": round(direct), "progress": 1, "note": "At or just off its destination"}
     if ships.inland(v.type, v.imo, v.length, v.beam, v.draught, flag_of(v.mmsi)): return out | {"distance_nm": round(direct), "basis": "straight", "note": "Straight-line distance: river routes are not worked out"}
     opts = shapes(v)
@@ -390,12 +407,14 @@ def destination(v, calls) -> dict | None:
     out |= {"distance_nm": far, "basis": "sea" if way else "straight", "via": way["via"] if way else [], "path": way["path"] if way else [], "speed": round(speed, 1), "eta_estimated": int(v.ts + hours * HOUR), "eta_low": int(v.ts + hours * .9 * HOUR), "eta_high": int(v.ts + hours * 1.15 * HOUR + 3 * HOUR)}
     notes = [d["note"]] if d["note"] else []
     notes.append((f"Shortest way by sea{', through ' + ' and '.join(way['via']) if way['via'] else ''}, about 10% either way" if way else "Straight line: the true way by sea is longer") + f". Time worked out from {source}")
-    if said and not out.get("eta_stale"):
+    if said and out.get("eta_stale"): notes.append("The arrival date the crew entered is old or was never set")
+    elif said:
         need = far / max(1, (said - v.ts) / HOUR)
-        if said <= v.ts or need > 1.35 * max(speed, 10): notes.append("The crew's arrival time cannot be met at any likely speed, so it is probably out of date")
+        if said <= v.ts or need > 1.5 * max(speed, 12) and hours - (said - v.ts) / HOUR > 6: notes.append("The crew's arrival time cannot be met at any likely speed, so it is probably out of date")
     last = next((c for c in reversed(calls) if c["kind"] == "berth" and c["left"]), None)
-    if last:
-        pts = fleet.track(v.mmsi, last["left"], now)
+    if last and last["code"] == p.code: notes.append("It left this port itself, so the crew has probably not entered the next one yet")
+    elif last:
+        pts = sane(fleet.track(v.mmsi, last["left"], now))
         gone = sum(nm(a[1], a[2], b[1], b[2]) for a, b in zip(pts, pts[1:]))
         if gone + far > 0: out["progress"], out["from"] = round(gone / (gone + far), 3), last["place"]
     return out | {"note": ". ".join(notes)}

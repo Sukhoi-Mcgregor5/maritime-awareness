@@ -83,14 +83,14 @@ class Viewer {
 
 /* Every recent picture of one place, for comparing. The ship may not have been there. */
 async function history(place, ts, signal) {
-  const iso = t => new Date(t * 1000).toISOString().slice(0, 19) + "Z", r = await fetch(`${PC}/stac/v1/search`, { method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ collections: [RADAR, OPTICAL], intersects: { type: "Point", coordinates: [place.lon, place.lat] }, datetime: `${iso(ts - 21 * 86400)}/${iso(ts + 14 * 86400)}`, limit: 60, sortby: [{ field: "datetime", direction: "desc" }], fields: { include: ["id", "collection", "properties.datetime", "properties.eo:cloud_cover", "properties.sar:polarizations"], exclude: ["links", "assets", "geometry", "bbox"] } }) });
+  const iso = t => new Date(t * 1000).toISOString().slice(0, 19) + "Z", r = await fetch(`${PC}/stac/v1/search`, { method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ collections: [RADAR, OPTICAL], intersects: { type: "Point", coordinates: [place.lon, place.lat] }, datetime: `${iso(ts - 21 * 86400)}/${iso(ts + 14 * 86400)}`, limit: 60, sortby: [{ field: "datetime", direction: "desc" }], fields: { include: ["id", "collection", "properties.datetime", "properties.eo:cloud_cover", "properties.sar:polarizations"], exclude: ["links", "assets", "geometry", "bbox"] } }) }).catch(e => { throw e.name === "AbortError" ? e : Error("The satellite catalogue could not be reached. Try again in a moment.") });
   if (!r.ok) throw Error("The satellite catalogue is not answering"); const seen = new Set();
   return (await r.json()).features.map(f => ({ scene: f.id, collection: f.collection, ts: Date.parse(f.properties.datetime) / 1000, cloud: f.properties["eo:cloud_cover"], bands: f.properties["sar:polarizations"]?.map(b => b.toLowerCase()) })).filter(p => { const k = p.collection + Math.round(p.ts / 90); return !(p.cloud > 60 || seen.has(k)) && seen.add(k) });
 }
 
 /* ---------------------------------------------------------------- vessel tab */
 export async function render(el, v, ctx) {
-  const { esc, utc, ago, row, signal } = ctx; let d;
+  const { esc, utc, ago, row, signal } = ctx; let d; el.onclick = null;
   el.innerHTML = `<div class="view skeleton"></div><p class="dim sm load">Finding the satellite passes that covered this ship. This takes a few seconds.</p>`;
   try { d = await ctx.api(`/space/${v.mmsi}`) } catch (e) { if (signal.aborted) return; el.innerHTML = `<div class="empty"><b>Satellite passes could not be loaded.</b><p class="sm">${esc(e.message)}</p><button>Try again</button></div>`; el.querySelector("button").onclick = () => render(el, v, ctx); return }
   if (signal.aborted) return;
@@ -98,8 +98,10 @@ export async function render(el, v, ctx) {
   for (const c of d.checks) if (!passes.some(p => p.scene === c.scene) && c.lat != null) passes.push({ ...c, usable: true, stored: true });          // earlier evidence whose pass is no longer listed
   passes.sort((a, b) => b.ts - a.ts);
   if (!passes.length) {
-    el.innerHTML = `<div class="empty"><b>${d.error ? "Satellite passes are not available right now." : "No satellite pass to show."}</b><p class="sm">${esc(d.error || (d.unknown ? `${d.unknown} radar ${d.unknown === 1 ? "pass" : "passes"} went over its likely route in the last 14 days, but we did not hear the ship close enough to those times to know where to look.` : "In the last 14 days no Sentinel satellite photographed the places where we heard this ship. Coverage of the open ocean is sparse, so this is normal."))}</p>${d.error ? "<button>Try again</button>" : ""}</div>`;
-    if (d.error) el.querySelector("button").onclick = () => render(el, v, ctx); return;
+    el.innerHTML = `<div class="empty"><b>${d.error ? "Satellite passes are not available right now." : "No satellite pass to show."}</b><p class="sm">${esc(d.error || (d.unknown ? `${d.unknown} radar ${d.unknown === 1 ? "pass" : "passes"} went over its likely route in the last 14 days, but we did not hear the ship close enough to those times to know where to look.` : "In the last 14 days no Sentinel satellite photographed the places where we heard this ship. Coverage of the open ocean is sparse, so this is normal."))}</p>${d.error ? "<button data-again>Try again</button>" : ctx.can(1) ? `<button data-wide>Search the wider network</button><p class="dim sm">Asks the AIS archive for positions we did not hear ourselves, then checks the best pass.</p>` : ""}</div>`;
+    const b = el.querySelector("button"); if (b) b.onclick = async () => {
+      if ("again" in b.dataset) return render(el, v, ctx); b.disabled = true; b.textContent = "Searching, about 15 seconds";
+      try { await ctx.api(`/space/${v.mmsi}/check`, { json: {} }); if (!signal.aborted) render(el, v, ctx) } catch (e) { if (!signal.aborted) { b.textContent = "Search the wider network"; b.disabled = false; el.querySelector(".empty p").textContent = e.message } } }; return;
   }
   const solid = p => ["confirmed", "absent"].includes(checks.get(p.scene)?.result), clear = p => p.usable && !p.edge && (p.cloud ?? 0) < 60;
   let cur = passes.find(solid) || passes.find(clear) || passes[0], sensor = "all", other = null, before = [], ticket = 0;
@@ -156,7 +158,7 @@ export async function render(el, v, ctx) {
     if (b.dataset.p) { const p = passes.find(p => p.scene === b.dataset.p); if (p) { if (!list().includes(p)) sensor = "all"; pick(p) } } else if (b.dataset.s) { sensor = b.dataset.s; const l = list(); l.includes(cur) || !l.length ? strip() : pick(l.find(clear) || l[0]) } else if ("cmp" in b.dataset) compare(); else if ("check" in b.dataset) measure(b);
   };
   $(".strip").onkeydown = e => { const l = list(), i = l.indexOf(cur), n = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: l.length - 1 }[e.key]; if (n != null && l[n]) { e.preventDefault(); pick(l[n]); $(".strip [aria-selected=true]")?.focus() } };
-  $(".lum input").oninput = e => $(".v").style.setProperty("--lum", e.target.value / 100);
+  $(".lum input").oninput = e => $(".view").style.setProperty("--lum", e.target.value / 100);
   pick(cur); log();
 }
 
@@ -185,7 +187,7 @@ export function init(ctx) {
 /* A radar find with no ship to open: show its picture. */
 export async function spot(o, ctx) {
   const { esc, utc, pos } = ctx, life = new AbortController();
-  ctx.dialog(`<div class="m-space spot"><h2>${esc(TIP[o.k] || "Radar find")}</h2><p class="sm">About ${+o.len} m long (give or take 60 m) at ${esc(pos(o.lat, o.lon))}, ${esc(o.area || "")}, ${utc(o.t)}.</p><div class="v view skeleton"></div><p class="sm">${esc(o.note)}.</p>${o.k === "unseen" ? `<p class="sm dim">This is a lead, not a finding. Naval and government ships need not transmit, receivers have gaps, and barges and structures under tow carry no AIS.</p>` : ""}<p class="dim sm credit">${credit(o.t)}</p><div><button value="cancel" formnovalidate>Close</button></div></div>`);
+  ctx.dialog(`<div class="m-space spot"><h2>${esc(TIP[o.k] || "Radar find")}</h2><p class="sm">About ${+o.len} m long (give or take 60 m) at ${esc(pos(o.lat, o.lon))}, ${esc(o.area || "")}, ${utc(o.t)}.</p><div class="v view skeleton"></div><p class="sm">${esc(o.note)}.</p>${o.k === "unseen" ? `<p class="sm dim">This is a lead, not a finding. Naval and government ships need not transmit, receivers have gaps, and barges and structures under tow carry no AIS.</p>` : ""}<p class="dim sm credit">${credit(o.t)}</p><div><button value="cancel" formnovalidate autofocus>Close</button></div></div>`);
   const box = document.querySelector("dialog[open] .m-space"), v = box?.querySelector(".v"); if (!v) return; box.closest("dialog").addEventListener("close", () => life.abort(), { once: true });
   try {
     const p = (await history(o, o.t, life.signal)).filter(p => p.collection === RADAR).sort((a, b) => Math.abs(a.ts - o.t) - Math.abs(b.ts - o.t))[0]; if (life.signal.aborted) return; if (!p || Math.abs(p.ts - o.t) > 120) throw Error("That pass is no longer in the archive");

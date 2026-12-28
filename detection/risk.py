@@ -6,6 +6,7 @@ single behaviour has ordinary explanations: it is worth less when weak, fades wi
 import time
 
 from config import settings
+from ontology.entities import FIRM
 from ontology.models import flag_of, valid_imo
 
 LISTING = {"sanction": (70, "Sanctioned vessel"), "mare.shadow": (50, "Listed as shadow fleet"),
@@ -18,6 +19,7 @@ STRENGTH = {1: .4, 2: 1, 3: 1.4, 4: 1.6}
 FRESH, GONE = 3, 30             # days an event counts in full, and until it no longer counts
 BEHAVIOUR = 30                  # most that all behaviour together can add, below the 50 that means high risk
 WEAK = 10                       # most that low-severity signals alone can add
+WRONG = 10                      # somebody else's number typed in: about as odd as an invalid one, and far below the 35 that makes a silence urgent
 SETTLED = ("false_positive", "benign", "explained", "unverified")        # findings that take an alert out of the score
 WATCH_FLAGS = set(settings.watch_flags.split(","))
 
@@ -42,11 +44,11 @@ def score(v, listing: dict | None = None, exposure: dict | None = None):
     """(0-100, [[points, reason], ...])"""
     f = []
     tags = listing["risk"].split(";") if listing else []
-    firm = listing and listing["match"] != "mmsi"
-    for t in tags:
-        if t in LISTING:
-            p, why = LISTING[t]
-            f.append([p if firm else p // 2, why + ("" if firm else " (MMSI match only, unconfirmed)")])
+    firm = listing and listing["match"] in FIRM
+    if "sanction" in tags or "mare.shadow" in tags: tags = [t for t in tags if t != "poi"]        # one entry carries both tags: count it once
+    if listing and listing["match"] == "imo?": tags = []; f.append([WRONG, f"Sends the IMO number of the listed ship {listing['name']}, but does not look like it"])
+    for p, why in sorted((LISTING[t] for t in tags if t in LISTING), reverse=True)[:None if firm else 1]:
+        f.append([p if firm else p // 2, why if firm else f"Possible match, unconfirmed: {why[0].lower() + why[1:]}"])
     if exposure and "sanction" not in tags: f.append([exposure["points"], exposure["reason"]])
     flag = flag_of(v.mmsi)
     if flag in WATCH_FLAGS: f.append([10, f"Flag on watch list ({flag})"])

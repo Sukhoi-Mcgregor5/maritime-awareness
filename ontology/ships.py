@@ -10,6 +10,8 @@ Sources
     (admiralty formula with draught exponent 0.66 and speed exponent 3), table 44 (weather and fouling), table 19 (fuel per kWh), CO2 factors.
 [D] MARPOL Annex I, regulation 18: a tanker in ballast must float at least at 2.0 + 0.02 L metres amidships."""
 
+import re
+
 RHO = 1.025                     # sea water, t/m3
 CO2 = {"oil": 3.114, "lng": 2.750}      # t CO2 per t fuel [C]
 
@@ -52,6 +54,13 @@ WORDS = {"gas": "LNG LPG GAS GAZ METHANE ETHANE ETHYLENE PROPANE BUTANE", "conta
 WORDS = {w: k for k, ws in WORDS.items() for w in ws.split()}
 
 
+# The PIANC tables describe the fleet of the 1990s. Standard ships built since carry more on the same length and beam (an ultramax bulk carrier
+# of 200 x 32 m: 63,000 t, not 48,000). (length x beam, factor on deadweight), fitted to the published deadweight of 170 ships in our own traffic
+# (Maritime Optima's public ship pages, read 28 December 2026) and tested on others.
+MODERN = {"tanker": [(5500, 1), (5850, 1.2), (6300, 1.12), (8000, 1.1), (10100, 1.05), (20000, 1.05)], "bulk": [(5500, 1), (5900, 1.15), (6080, 1.22), (6400, 1.3), (7200, 1.1), (7350, 1.14), (9500, 1), (13000, 1.03), (15000, .97), (21000, 1)],
+          "general": [(900, 1.4), (1500, 1.35), (2200, 1.25), (2900, 1.05), (5400, .85)], "gas": [(900, 1), (1600, 1.25), (6800, 1.25), (10500, 1)], "container": [(6000, 1), (6800, 1.1), (8500, 1), (14000, 1.1), (19700, 1.15), (23000, .97)]}
+
+
 def between(rows, x, key):
     """Rows either side of x (by key) and how far along x lies; the ends hold."""
     if x <= key(rows[0]): return rows[0], rows[0], 0.0
@@ -69,11 +78,15 @@ def hull(kind, length, beam, seen=0.0) -> dict:
     T, cb = mix(lambda r: r[5]), mix(lambda r: r[1] / (RHO * r[3] * r[4] * r[5]))
     share, lpp = mix(lambda r: r[0] / r[1]), length * mix(lambda r: r[3] / r[2])
     if kind == "gas" and length >= 265: share *= .86        # LNG is light: Huashan (295 x 45 m) 91,753 t and Toho Emerald (290 x 45.8 m) 89,667 t, against a table that mixes in LPG ships
-    if seen > T: T = min(seen, T * 1.22)            # it has floated deeper than the class average, so it can
+    p, q, u = between(MODERN.get(kind, [(1, 1)]), length * beam, lambda r: r[0])
+    f = p[1] + (q[1] - p[1]) * u                    # half of the difference is fullness (more in box-shaped coasters), up to the 0.9 of the fullest hulls, the rest draught
+    cb, full = min(.9, cb * f ** (.7 if kind == "general" else .5)), cb * f
+    T *= full / cb
+    typical, T = T, min(max(seen, T), T * 1.22)     # when it has floated deeper than the class average, it can
     disp = RHO * lpp * beam * T * cb
-    spread = .3 if kind == "general" else .13 if .85 < length * beam / (mix(lambda r: r[2] * r[4])) < 1.15 else .22     # beyond the table's largest or smallest ship
+    spread = .3 if kind == "general" else .22 if length * beam < 4000 else .15 if .85 < length * beam / (mix(lambda r: r[2] * r[4])) < 1.15 else .22     # beyond the table's largest or smallest ship
     room = lambda x: (x * (1 - spread), x, x * (1 + spread))
-    return {"kind": kind, "lpp": lpp, "beam": beam, "cb": cb, "draught": (max(seen, T * .93), T, max(T * 1.1, seen)), "displacement": room(disp), "deadweight": room(disp * share), "light": disp * (1 - share)}
+    return {"kind": kind, "lpp": lpp, "beam": beam, "cb": cb, "typical": typical, "draught": (min(T, typical * .93), T, max(T * 1.1, min(seen, typical * 1.6))), "displacement": room(disp), "deadweight": room(disp * share), "light": disp * (1 - share)}
 
 
 def afloat(h, T) -> float:
@@ -87,6 +100,25 @@ def afloat(h, T) -> float:
 # clear humps, empty and full; these are the valleys between them, read off 5,600 ships in our own data (December 2026).
 # For tankers over 215 m the empty hump lies 15 to 30% above the MARPOL minimum [D], as it should. Container ships have no valley: they are never simply empty or full.
 BANDS = {"tanker": [(170, .82, .93), (215, .78, .9), (1e9, .68, .85)], "bulk": [(1e9, .66, .85)], "general": [(1e9, .8, .95)], "gas": [(265, .74, .9), (1e9, .88, .92)], "container": [(1e9, .7, .88)], "vehicle": [(1e9, .7, .88)]}
+
+
+def empty(h, length) -> tuple:
+    """Draught range (m) of the ship when empty. Tankers may not float higher than the MARPOL minimum [D]; the top is the edge of the empty hump in BANDS."""
+    top = band(h["kind"], length)[0] * h["typical"]
+    low = 2 + .02 * h["lpp"] if h["kind"] == "tanker" and length >= 120 else .45 * h["typical"]       # other ships: about where the hump begins in our data
+    return min(low, .9 * top), top
+
+
+# Words in names and destinations of offshore service ships, which often broadcast the "cargo" type.
+WORK = {"WINDFARM": "a wind farm", "WIND FARM": "a wind farm", "OFFSHORE": "offshore work", "PLATFORM": "a platform", "OILFIELD": "an oil field", "RIG": "a rig"}
+CREWBOATS = ("ESVAGT", "WINDEA", "ACTA ", "WIND OF ", "BOURBON", "SKANDI", "NORMAND", "HAVILA", "VOS ", "EDDA ")          # fleets of offshore service owners
+
+
+def work_boat(name, dest, length) -> str:
+    """Why a ship that calls itself cargo is probably an offshore service vessel, or ""."""
+    if length > 170: return ""
+    if fleet := next((f.strip() for f in CREWBOATS if f"{name or ''} ".upper().startswith(f)), ""): return f"names beginning with {fleet} belong to offshore service fleets"
+    return next((f"its destination names {what}" for w, what in WORK.items() if re.search(rf"\b{w}S?\b", (dest or "").upper())), "")
 
 
 def band(kind, length): return next(b[1:] for b in BANDS[kind] if length < b[0])

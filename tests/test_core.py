@@ -508,8 +508,27 @@ def test_a_refusal_is_respected(monkeypatch):
     import httpx
     from ingestion import openwaters as o
     n = []
-    def get(path, params): n.append(path); return httpx.Response(429, headers={"Retry-After": "600"}, request=httpx.Request("GET", "https://x"))
-    monkeypatch.setattr(o, "_http", type("C", (), {"get": staticmethod(get)})); monkeypatch.setitem(o._held, "until", 0.0)
+    def answer(q): n.append(q.url.path); return httpx.Response(429, headers={"Retry-After": "600"})
+    monkeypatch.setattr(o, "_http", httpx.Client(base_url="https://x", transport=httpx.MockTransport(answer))); monkeypatch.setitem(o._held, "until", 0.0)
     for _ in range(5):
         with pytest.raises(o.Busy): o.lookup(250000001)
     assert len(n) == 1 and 590 < o._held["until"] - time.time() < 620
+
+
+def test_every_authority_listing_a_ship_counts(f):
+    row = lambda i, risk, ds, mmsi=None: {"id": i, "imo": 9074729, "mmsi": mmsi, "name": i.upper(), "risk": risk, "datasets": ds, "flag": "", "url": "", "aliases": ""}
+    f.set_listings([row("uk", "sanction", "gb_fcdo_sanctions"), row("ua", "mare.shadow;poi", "ua_war_sanctions", 250000001)])       # the weaker entry comes last
+    run(lambda: f.on_message(static(250000001, T0, 9074729)))
+    m = f.match(f.v[250000001]); assert "sanction" in m["risk"].split(";") and {"gb_fcdo_sanctions", "ua_war_sanctions"} <= set(m["datasets"].split(";"))
+    assert f.v[250000001].risk >= 70 and f.l_mmsi[250000001] in f.listings
+
+
+def test_a_small_boat_using_a_tankers_number_is_unconfirmed(f):
+    f.set_listings([{"id": "x", "imo": 9074729, "mmsi": 273000001, "name": "BIG TANKER", "risk": "sanction", "datasets": "gb_fcdo_sanctions", "flag": "", "url": "", "aliases": ""}])
+    run(lambda: (f.on_message(static(273000001, T0, 9074729, name="BIG TANKER", length=250)), f.on_message(static(563000001, T0 + 5, 9074729, 37, "FAIR WINDS", 14))))
+    assert f.match(f.v[273000001])["match"] == "imo" and f.match(f.v[563000001])["match"] == "imo?"
+    f.set_listings([{"id": "y", "imo": 9241061, "mmsi": None, "name": "SHADOW", "risk": "mare.shadow", "datasets": "ua_war_sanctions", "flag": "", "url": "", "aliases": ""}])
+    def near(risk_only):
+        f.on_message(static(273000002, T0, 9241061, name="SHADOW")); f.on_message(pos(273000002, T0 + 60, *MID, sog=0)); f.v[273000002].risk = 90
+        return f.engine._listed_near([MID], f.v[273000001], T0, T0 + 600)
+    assert run(lambda: near(1)) is None                                      # a high score is not a sanction

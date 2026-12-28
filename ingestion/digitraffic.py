@@ -6,6 +6,7 @@ import time
 
 import httpx
 
+from ingestion import fetch
 from ontology.models import vessel_type
 
 log = logging.getLogger("digitraffic")
@@ -30,22 +31,36 @@ def static(v):
             "eta": f"{mo:02d}-{d:02d} {h % 24:02d}:{mi % 60:02d}" if 1 <= mo <= 12 and d else "", "via": "digitraffic"}
 
 
+def stamped(f): return f["properties"]["timestampExternal"], position(f)
+
+
 async def poll(on_message, on_state):
     since, meta = 0, 0
-    async with httpx.AsyncClient(timeout=40, limits=httpx.Limits(keepalive_expiry=150), headers={"Digitraffic-User": "maritime-awareness", "Accept-Encoding": "gzip"}) as c:
+    with httpx.Client(base_url=BASE, timeout=40, limits=httpx.Limits(keepalive_expiry=150), headers={"Digitraffic-User": "maritime-awareness"}) as c:
+        def rows(path, make, find=lambda d: d, **q):
+            """(messages, records). A record that cannot be read is left out: it would otherwise stop every poll it is in."""
+            r = fetch.get(path, c, limit=40 << 20, seconds=60, params=q); r.raise_for_status()
+            out, records = [], find(r.json())
+            for x in records:
+                try: out.append(make(x))
+                except (KeyError, TypeError, ValueError, AttributeError): pass
+            if records and not out: raise ValueError("no record could be read")
+            return [m for m in out if m]
+
+        async def give(messages):
+            for i, m in enumerate(messages):
+                on_message(m)
+                if i % 200 == 199: await asyncio.sleep(0)
+
         while True:
             try:
                 now = time.time()
                 if now - meta > 1800:
-                    r = await c.get(BASE + "/vessels"); r.raise_for_status()
-                    for v in r.json():
-                        if now - v["timestamp"] / 1000 < 172800 and (m := static(v)): on_message(m)
+                    await give(await asyncio.to_thread(rows, "/vessels", lambda v: static(v) if now - v["timestamp"] / 1000 < 172800 else None))
                     meta = now
-                r = await c.get(BASE + "/locations", params={"from": since or int((now - 1800) * 1000)}); r.raise_for_status()
-                fs = r.json()["features"]
-                for f in fs:
-                    if m := position(f): on_message(m)
-                since = max([f["properties"]["timestampExternal"] for f in fs] + [since]) + 1 if fs else since
+                ms = await asyncio.to_thread(rows, "/locations", stamped, lambda d: d["features"], **{"from": since or int((now - 1800) * 1000)})
+                await give([m for _, m in ms if m])
+                since = max([min(t, int((now + 60) * 1000)) + 1 for t, _ in ms] + [since])           # a wrong clock far ahead must not end the feed
                 on_state(True, "")
             except asyncio.CancelledError:
                 raise

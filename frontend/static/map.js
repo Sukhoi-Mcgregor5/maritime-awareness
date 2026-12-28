@@ -1,5 +1,5 @@
 /* The live picture: base map, ships, layers, tracks, sun, zone drawing and replay. */
-import { $, S, on as listen, emit, api, maybe, guard, toast, dialog, BTNS, esc, css, num, utc, ago, flag, now, setNow, store, feat, fc, path, opts, svg, alertName, TYPES, TNAME, ATYPE, SEV, GROUP, groupOf, phone, quiet, can } from "./core.js";
+import { $, S, on as listen, emit, api, maybe, guard, toast, dialog, BTNS, esc, css, num, utc, ago, plain, flag, now, setNow, store, feat, fc, path, opts, svg, alertName, TYPES, TNAME, ATYPE, SEV, GROUP, groupOf, phone, quiet, can } from "./core.js";
 import { subsolar } from "./sun.js";
 import { openShip } from "./file.js";
 import { show, hide, openAlert, loadZones, addZone } from "./panels.js";
@@ -34,8 +34,8 @@ export function draw() {
   const t = now(), cut = t - 86400, out = [], vec = [], n = { risk: 0, cargo: 0, tanker: 0, fishing: 0, rest: 0 }, near = map.getZoom() >= 7.5, b = near && bounds(), top = new Set(S.board.slice(0, 12).map(x => x.mmsi));
   for (const [m, v] of fleet) {
     if (v.ts < cut) { fleet.delete(m); continue }
-    if (t - v.ts > 3600 && on.world && worldSeen.get(m) > v.ts) continue;   // the network heard it later, elsewhere
     const g = groupOf(v.t); n[g]++; if (v.r >= 50) n.risk++;
+    if (t - v.ts > 3600 && on.world && worldSeen.get(m) > v.ts) continue;   // the network heard it later, elsewhere
     if (onlyRisk ? v.r < 50 : hidden.has(g)) continue;
     out.push(feat(m, +v.lon.toFixed(5), +v.lat.toFixed(5), { m, g, r: v.r, h: v.h ?? 0, d: v.h == null || (v.sog ?? 0) < .5 ? 0 : 1, o: t - v.ts > 7200 ? 1 : 0, l: names[m] || "" }));
     if (v.h != null && v.sog >= .5 && t - v.ts < 3600) {
@@ -47,8 +47,8 @@ export function draw() {
 }
 function legend(n) {
   const el = $("#legend"), was = document.activeElement?.closest?.("#legend button")?.dataset.g;
-  el.innerHTML = Object.entries(GROUP).map(([k, [l, c]]) => `<button data-g="${k}" aria-pressed="${!hidden.has(k)}" title="Show or hide"><i style="--c:var(${c})"></i>${l}<span>${num(n[k])}</span></button>`).join("") +
-    `<button data-g="risk" aria-pressed="${onlyRisk}" class="only" title="Show only ships scoring 50 or more"><i class="ring"></i>${onlyRisk ? "High risk only" : "High risk"}<span>${num(n.risk)}</span></button>`;
+  el.innerHTML = Object.entries(GROUP).map(([k, [l, c]]) => `<button data-g="${k}" aria-pressed="${!hidden.has(k)}" title="${l} heard in the analysed areas in the last 24 hours. Select to show or hide them."><i style="--c:var(${c})"></i>${l}<span>${num(n[k])}</span></button>`).join("") +
+    `<button data-g="risk" aria-pressed="${onlyRisk}" class="only" title="Ships in the analysed areas scoring 50 or more, heard in the last 24 hours. Select to show only these."><i class="ring"></i>${onlyRisk ? "High risk only" : "High risk"}<span>${num(n.risk)}</span></button>`;
   if (was) $(`[data-g=${was}]`, el)?.focus();
 }
 $("#legend").onclick = e => { const b = e.target.closest("button"); if (!b) return; const g = b.dataset.g; if (g === "risk") onlyRisk = !onlyRisk; else { hidden.has(g) ? hidden.delete(g) : hidden.add(g); store.set("hidden", [...hidden]) } draw() };
@@ -58,7 +58,7 @@ export function mark(p) { if (p !== undefined) selPos = p; const v = S.sel && fl
 function ranked() { map.getSource("ranked")?.setData(fc(replay ? [] : S.board.slice(0, 12).flatMap((b, i) => { const v = fleet.get(b.mmsi) || b; return v.lat == null ? [] : [feat(b.mmsi, v.lon, v.lat, { m: b.mmsi, l: b.name || String(b.mmsi), i })] }))) }
 
 /* ---------------------------------------------------------------- base map */
-const WORLD = "https://ais.openwaters.io/v1/vessels/tiles.json?kind=vessel", LAND = "#1e2c38", SEA = "#0c1721";
+const WORLD = "ships://ais.openwaters.io/v1/vessels/tiles.json?kind=vessel", LAND = "#1e2c38", SEA = "#0c1721";
 /* The published style, recoloured: light land would fight the ships, so land is a quiet step above the sea and the coast is a fine line. */
 function restyle(s) {
   s.layers = s.layers.filter(l => l.id !== "water_shadow");
@@ -74,7 +74,8 @@ function restyle(s) {
 const PROJ = () => ({ type: flat ? "mercator" : ["interpolate", ["linear"], ["zoom"], 5.5, "vertical-perspective", 7.5, "mercator"] });
 const SKY = { "sky-color": "#0a1118", "horizon-color": "#1d3343", "fog-color": "#0a1118", "sky-horizon-blend": .6, "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, .75, 4, .55, 7, 0] };
 let flat = store.get("flat", false);
-export function toggleGlobe() { flat = !flat; store.set("flat", flat); map.setProjection(PROJ()); toolbar(); if (!flat && map.getZoom() > 5.5) toast("The globe shows when you zoom out") }
+const early = () => map?.ready ? false : (toast("The map is still loading"), true);
+export function toggleGlobe() { if (early()) return; flat = !flat; store.set("flat", flat); map.setProjection(PROJ()); toolbar(); if (!flat && map.getZoom() > 5.5) toast("The globe shows when you zoom out") }
 
 export const LAYERS = { world: ["Ships worldwide", 1], alerts: ["Open alerts", 1], ranked: ["Ships of interest", 1], vectors: ["Course ahead (15 min, zoom in)", 1], areas: ["Analysed areas, tinted by activity", 1], night: ["Day and night", 1], zones: ["Monitored zones", 1], "space-": ["Satellite findings", 1], "signals-": ["News and incidents", 1], hazards: ["Storms and hazards", 1], interference: ["Suspected GNSS interference", 1], cables: ["Submarine cables (indicative)", 0], eez: ["Maritime boundaries (EEZ)", 0], seamarks: ["Sea marks (zoom in)", 0] };
 const on = { ...Object.fromEntries(Object.entries(LAYERS).map(([k, v]) => [k, !!v[1]])), ...store.get("layers", {}) };
@@ -85,14 +86,15 @@ const reticle = () => image(96, x => { x.strokeStyle = "#fff"; x.lineWidth = 3.5
 
 const fitGlobe = () => { const e = $("#map"); return Math.max(.6, Math.min(3.4, 2.25 + Math.log2(Math.min(e.clientWidth * .94, e.clientHeight * (phone.matches ? .46 : .9)) * .5 / 345))) };   // measured: radius 345 px at zoom 2.25, latitude 32
 export async function initMap() {
-  let style; try { const r = await fetch("https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"); if (!r.ok) throw Error(r.status); style = restyle(await r.json()) }
+  ml.addProtocol("ships", ask);
+  let style; try { const r = await fetch("https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json", { signal: AbortSignal.timeout?.(9000) }); if (!r.ok) throw Error(r.status); style = restyle(await r.json()) }
   catch (e) { console.warn("base map", e); toast("The base map did not load. Ships are still shown."); style = { version: 8, sources: {}, glyphs: "https://tiles.basemaps.cartocdn.com/fonts/{fontstack}/{range}.pbf", layers: [{ id: "background", type: "background", paint: { "background-color": SEA } }] } }
   style.projection = PROJ(); style.sky = SKY; const sm = phone.matches;
-  map = S.map = new ml.Map({ container: "map", style, center: [22, 32], zoom: fitGlobe(), minZoom: .6, maxZoom: 17, maxPitch: 0, hash: "map", dragRotate: false, pitchWithRotate: false, attributionControl: false, fadeDuration: quiet.matches ? 0 : 200 });
+  map = S.map = new ml.Map({ container: "map", style, center: [44, 30], zoom: fitGlobe(), minZoom: .6, maxZoom: 17, maxPitch: 0, hash: "map", dragRotate: false, pitchWithRotate: false, attributionControl: false, fadeDuration: quiet.matches ? 0 : 200 });
   map.setPadding({ bottom: sm ? $("#map").clientHeight * .54 : 40, top: sm ? 40 : 0, left: 0, right: 0 });
   map.touchZoomRotate.disableRotation(); map.keyboard.disableRotation(); map.getCanvas().setAttribute("aria-label", "Map of ships. Use the ships and alerts lists for a keyboard-friendly view.");
   map.addControl(new ml.AttributionControl({ compact: sm }), "bottom-right"); map.addControl(new ml.ScaleControl({ unit: "nautical", maxWidth: 90 }), "bottom-right");
-  map.on("style.load", setup); let again; map.on("error", e => { console.warn("map", e.error?.message); const w = map.getSource("world"); if (e.sourceId === "world" && w && !w.tiles && !again) again = setTimeout(() => { again = null; w.setUrl(WORLD) }, 60e3) });   // the tile address itself can be refused when busy: ask again
+  map.on("style.load", setup); map.on("error", e => { if (e.error?.message !== PAUSED) console.warn("map", e.error?.message) });
   toolbar(); wire();
 }
 const colour = g => ["match", g, ...Object.entries(GROUP).filter(([k]) => k !== "rest").flatMap(([k, v]) => [k, css(v[1])]), css("--rest")];
@@ -148,12 +150,12 @@ function setup() {
   if (phone.matches) $(".maplibregl-ctrl-attrib")?.classList.remove("maplibregl-compact-show");
   map.ready = true; sun(); syncLayers(); draw(); tick(); loadZones(); drawAlerts(); areas(); slowLayers();
   map.on("idle", dedupe); setInterval(() => { if (!document.hidden && on.world && !replay) map.refreshTiles("world") }, 30e3); setInterval(() => { if (!document.hidden) sun() }, 120e3); setInterval(() => { if (!document.hidden) slowLayers() }, 900e3);
-  emit("map", map);
+  emit("map", map); if (hold()) wake(); if (then) { then(); then = null }
 }
 export const syncLayers = () => { for (const k in LAYERS) setLayer(k, on[k], true) };
 const CARRY = { ranked: ["itracks"], alerts: [], areas: ["areas-n"] };   // layers that follow another one's switch
 export function setLayer(k, v, quietly) {
-  on[k] = v; if (!quietly) store.set("layers", on); if (!map.ready) return; if (k === "world") worldFilter();
+  on[k] = v; if (!quietly) store.set("layers", on); if (!map?.ready) return; if (k === "world") { worldFilter(); emit("world", hold()) }
   const ids = k.endsWith("-") ? map.getStyle().layers.map(l => l.id).filter(i => i.startsWith(k)) : [k, k + "-l", ...(CARRY[k] || [])];
   if (k !== "world") for (const l of ids) if (map.getLayer(l)) map.setLayoutProperty(l, "visibility", v ? "visible" : "none");
   if (k === "cables" && v) map.getSource("cables").setData("/cables.json"); if (k === "alerts") pulses();
@@ -172,12 +174,35 @@ listen("board", async b => {
 });
 const tracks = new Map();
 
+/* Everything asked of Open Waters passes through here. It refuses busy visitors with "Retry-After", and counts requests made
+   during a refusal against them, so nothing is sent until that time has passed: tiles already fetched stay on the map meanwhile. */
+const PAUSED = "Worldwide ships are paused", kept = new Map(), sent = []; let fails = 0, waking, good = 0;
+const hold = () => { const h = store.get("worldHold", null); return h?.until > Date.now() && h.until < Date.now() + 75e5 ? h : null };
+const lag = () => hold() && good ? (Date.now() - good) / 1000 : 0;      // how much older the ages in kept tiles have become
+function wake() { clearTimeout(waking); const h = hold(); emit("world", h); waking = h ? setTimeout(wake, h.until - Date.now() + 500) : 0; if (!h && map?.ready && on.world) { const w = map.getSource("world"); w.tiles ? map.refreshTiles("world") : w.setUrl(WORLD) } }
+function pause(sec, why) { store.set("worldHold", { until: Date.now() + sec * 1000, why }); wake() }
+const wait = (ms, sig) => new Promise((ok, no) => { const t = setTimeout(ok, ms); sig.addEventListener("abort", () => { clearTimeout(t); no(new DOMException("", "AbortError")) }, { once: true }) });
+async function ask({ url, type }, { signal }) {
+  const real = url.replace("ships:", "https:"), json = type === "json", old = kept.get(real), give = d => ({ data: json ? d : d.slice(0) }), young = json ? 36e5 : map.getZoom() >= 6 ? 55e3 : 170e3;
+  if (old && Date.now() - old.at < young) return give(old.d);
+  const refuse = () => { if (!waking) wake(); if (old) return give(old.d); throw Error(PAUSED) }; if (hold()) return refuse();
+  while (sent.length && Date.now() - sent[0] > 6e4) sent.shift();
+  while (sent.length >= 80) { if (old) return give(old.d); await wait(Math.max(100, 6e4 - (Date.now() - sent[0])), signal); while (sent.length && Date.now() - sent[0] > 6e4) sent.shift(); if (hold()) return refuse() }   // under their 90 requests a minute
+  sent.push(Date.now()); let r, d;
+  try { r = await fetch(real, { signal }); if (r.ok) d = json ? await r.json() : await r.arrayBuffer() } catch (e) { if (signal.aborted) throw e }
+  if (r?.status === 404) d = new ArrayBuffer(0);
+  if (!d) { if (!hold()) { const a = r?.headers.get("retry-after"), s = /^\d+$/.test(a) ? +a : (Date.parse(a) - Date.now()) / 1000; r?.status === 429 ? pause(Math.min(7200, Math.max(30, s || 60 * 2 ** Math.min(4, fails++))) + 5, "asked") : pause(60 * 2 ** Math.min(4, fails++), "down") } return refuse() }
+  fails = 0; good = Date.now(); if (json) d = { ...d, tiles: (d.tiles || []).map(t => t.replace(/^https:/, "ships:")) };
+  kept.delete(real); kept.set(real, { at: good, d }); if (kept.size > 60) kept.delete(kept.keys().next().value); return give(d);
+}
+listen("world", h => { const el = $("#paused"); el.hidden = !h || !on.world; if (h) el.textContent = `${h.why === "asked" ? "The worldwide ship network asked for a pause" : "The worldwide ship network is not answering"}. Trying again at ${utc(h.until / 1000).slice(11, 16)} UTC. The analysed areas still work.` });
+
 /* World tiles: hide ships the server also tracks, so each appears once. */
 let worldGroup, worldBase; const worldSeen = new Map();
 function dedupe() {
   if (!map.ready || !on.world) return; let ch = 0;
   for (const f of map.querySourceFeatures("world", { sourceLayer: "vessels" })) {
-    const m = f.id, v = fleet.get(m), p = f.properties, ts = now() - (p.age_s || 0); if (worldSeen.size > 60000) worldSeen.clear();
+    const m = f.id, v = fleet.get(m), p = f.properties, ts = now() - (p.age_s || 0) - lag(); if (worldSeen.size > 60000) worldSeen.clear();
     if (!worldSeen.has(m) && v && now() - v.ts > 3600) ch = 1; worldSeen.set(m, ts);
     if (v && ts > v.ts + 60 && map.getZoom() >= 7) { const [lo, la] = f.geometry.coordinates; Object.assign(v, { lon: lo, lat: la, ts, sog: p.sog ?? v.sog, h: p.hdg ?? v.h }); ch = 1 } if (p.name) names[m] ??= p.name;
     const at = { source: "world", sourceLayer: "vessels", id: m }, st = { dup: !!v && (now() - v.ts <= 3600 || v.ts >= ts), listed: S.listed.has(m) }, o = map.getFeatureState(at);
@@ -189,11 +214,12 @@ function worldFilter() { if (!worldBase) return; const off = ["literal", [...hid
 /* ---------------------------------------------------------------- alerts */
 export const alerts = new Map(); let since = 0;
 /* Holds open alerts. After the first load only new ones are fetched; "fresh" reloads everything (after triage). */
-export const loadAlerts = guard(async fresh => {
-  if (fresh) since = 0; const a = (await api(`/alerts?status=open&limit=500&since=${since}`)).items; if (!since) alerts.clear();
+export const loadAlerts = guard(async (fresh, late) => {
+  if (fresh) since = 0; const q = `/alerts?status=open&limit=500&since=${since}`, first = !since, got = await Promise.all([api(q), first ? api(q + "&min_severity=3") : { items: [] }]), a = got.flatMap(r => r.items); if (first) alerts.clear();   // the newest 500 may leave out older severe ones
+  if (late && !a.some(x => x.id === late)) { const x = await maybe(`/alerts/${late}`); if (x?.status === "open") a.push(x) }      // satellite findings are dated when the picture was taken, not when they arrive
   for (const x of a) { alerts.set(x.id, x); since = Math.max(since, x.ts) } drawAlerts(); emit("alerts", alerts);
 });
-function drawAlerts() { map?.getSource("alerts")?.setData(fc([...alerts.values()].filter(x => x.lat != null).map(x => feat(x.id, x.lon, x.lat, { a: x.id, s: x.severity, tip: `${ATYPE[x.type] || x.label}, ${SEV[x.severity].toLowerCase()}\n${alertName(x)}` })))); pulses() }
+function drawAlerts() { map?.getSource("alerts")?.setData(fc([...alerts.values()].filter(x => x.lat != null).map(x => feat(x.id, x.lon, x.lat, { a: x.id, s: x.severity, tip: `${ATYPE[x.type] || x.label}, ${(SEV[x.severity] || "").toLowerCase()} severity\n${alertName(x)}\n${plain(x.title)}` })))); pulses() }
 let rings = [];
 /* Only critical alerts move. DOM markers with CSS animation: the map itself is not redrawn for them. */
 function pulses() {
@@ -210,8 +236,10 @@ function aging(p) {
 }
 export function drawTrack(p) { map?.getSource("track")?.setData(fc([...aging(p), ...p.map((a, i) => feat(i, a[2], a[1], { a: i / p.length, tip: `${utc(a[0])}${a[3] == null ? "" : `\n${a[3]} kn`}` }))])) }
 export const cursor = c => map?.getSource("cursor")?.setData(fc(c ? [feat(1, c[1], c[0], {})] : []));
-export function fit(pts, pad = 70, maxZoom = 12) { const b = new ml.LngLatBounds(); pts.forEach(c => b.extend(c)); map.fitBounds(b, { padding: phone.matches ? 30 : pad, maxZoom, duration: quiet.matches ? 0 : 900 }) }
-export const fly = (lon, lat, zoom) => map?.flyTo({ center: [lon, lat], zoom, duration: quiet.matches ? 0 : 1100, essential: false });
+let then = null;      // where to go once the map exists
+export const closer = z => Math.max(map?.getZoom() ?? 0, z);
+export function fit(pts, pad = 70, maxZoom = 12) { if (!map) return then = () => fit(pts, pad, maxZoom); const b = new ml.LngLatBounds(); pts.forEach(c => b.extend(c)); map.fitBounds(b, { padding: phone.matches ? 30 : pad, maxZoom, duration: quiet.matches ? 0 : 900 }) }
+export const fly = (lon, lat, zoom) => !map ? then = () => fly(lon, lat, zoom) : map.flyTo({ center: [lon, lat], zoom, duration: quiet.matches ? 0 : 1100, essential: false });
 
 /* ---------------------------------------------------------------- sun */
 /* Area where the sun is below alt degrees, as strips of longitude. */
@@ -235,13 +263,14 @@ function wire() {
   const pop = new ml.Popup({ closeButton: false, closeOnClick: false, offset: 14, className: "hover" }); let wait;
   const hit = p => { if (!map.ready) return null; const k = matchMedia("(pointer:coarse)").matches ? 14 : 5; return map.queryRenderedFeatures([[p.x - k, p.y - k], [p.x + k, p.y + k]], { layers: HIT.filter(l => map.getLayoutProperty(l, "visibility") !== "none") }).filter(f => !f.state?.dup).sort((a, b) => far(a, p) - far(b, p))[0] };
   const far = (f, p) => { const q = map.project(f.geometry.coordinates); return Math.hypot(q.x - p.x, q.y - p.y) - (f.layer.id === "alerts" && f.properties.s > 2 ? 4 : 0) };
+  const theirs = p => { const l = map.getStyle().layers.map(l => l.id).filter(i => /^(space|signals)-/.test(i)); return l.length > 0 && map.queryRenderedFeatures(p, { layers: l }).length > 0 };      // marks a module answers for itself
   map.on("mousemove", e => { clearTimeout(wait); wait = setTimeout(() => {
-    const f = hit(e.point); map.getCanvas().style.cursor = drawing ? "crosshair" : f ? "pointer" : ""; if (!f || drawing) return pop.remove();
-    const p = f.properties; let h; if (p.mmsi) h = card(p.name || "MMSI " + p.mmsi, [flag(p.flag), p.sog != null && `${p.sog} kn`, `heard ${ago(now() - (p.age_s || 0))}`], S.listed.has(p.mmsi) && "MMSI is on a sanctions list. Open to confirm.");
+    if (map.ready && !drawing && theirs(e.point)) return pop.remove(); const f = hit(e.point); map.getCanvas().style.cursor = drawing ? "crosshair" : f ? "pointer" : ""; if (!f || drawing) return pop.remove();
+    const p = f.properties; let h; if (p.mmsi) h = card(p.name || "MMSI " + p.mmsi, [flag(p.flag), p.sog != null && `${p.sog} kn`, `heard ${ago(now() - (p.age_s || 0) - lag())}`], S.listed.has(p.mmsi) && "MMSI is on a sanctions list. Open to confirm.");
     else if (p.m) { const v = fleet.get(p.m); h = card(names[p.m] || "MMSI " + p.m, [TNAME[TYPES[v?.t ?? 0]], v?.sog != null && `${v.sog} kn`, v && !replay && `heard ${ago(v.ts)}`], v?.r >= 20 && `Risk ${v.r}`) } else h = card(...String(p.tip).split("\n").reduce((o, x, i) => (i ? o[1].push(x) : o[0] = x, o), ["", []]));
     pop.setLngLat(f.geometry.coordinates).setHTML(h).addTo(map) }, 40) });
   map.on("mouseout", () => { clearTimeout(wait); pop.remove() });
-  map.on("click", e => { if (drawing) return addPoint(e.lngLat); const theirs = map.getStyle().layers.map(l => l.id).filter(i => /^(space|signals)-/.test(i)); if (theirs.length && map.queryRenderedFeatures(e.point, { layers: theirs }).length) return; const f = hit(e.point); if (!f) return; pop.remove(); const p = f.properties; if (p.a && f.layer.id === "alerts") { show("alerts"); openAlert(p.a) } else if (p.m || p.mmsi) openShip(p.m || p.mmsi) });
+  map.on("click", e => { if (!map.ready) return; if (drawing) return addPoint(e.lngLat); if (theirs(e.point)) return; const f = hit(e.point); if (!f) return; pop.remove(); const p = f.properties; if (p.a && f.layer.id === "alerts") { show("alerts"); openAlert(p.a) } else if (p.m || p.mmsi) openShip(p.m || p.mmsi) });
   map.on("dblclick", e => { if (drawing) { e.preventDefault(); finishDraw() } });
   let t; map.on("moveend", () => { clearTimeout(t); t = setTimeout(() => tick(true), 500) });
 }
@@ -249,7 +278,7 @@ const card = (t, l, w) => `<b>${esc(t)}</b><span>${l.filter(Boolean).map(esc).jo
 
 /* ---------------------------------------------------------------- drawing a zone */
 const plot = f => map.getSource("draw").setData(fc(f));
-export function startDraw() { if (phone.matches) hide(); drawing = []; map.doubleClickZoom.disable(); $("#hint").hidden = false; $("#hint").innerHTML = `<span>Click the map to add corners</span><button data-done>Finish</button><button data-cancel>Cancel</button>`; map.getCanvas().style.cursor = "crosshair" }
+export function startDraw() { if (early()) return; if (phone.matches) hide(); drawing = []; map.doubleClickZoom.disable(); $("#hint").hidden = false; $("#hint").innerHTML = `<span>Click the map to add corners</span><button data-done>Finish</button><button data-cancel>Cancel</button>`; map.getCanvas().style.cursor = "crosshair" }
 export function stopDraw() { drawing = null; $("#hint").hidden = true; plot([]); setTimeout(() => map.doubleClickZoom.enable(), 300); map.getCanvas().style.cursor = "" }
 function addPoint(l) { const c = [+l.lng.toFixed(4), +l.lat.toFixed(4)], q = drawing.at(-1); if (q && q[0] === c[0] && q[1] === c[1]) return; drawing.push(c); plot([...drawing.map((c, i) => feat(i, ...c, {})), ...(drawing.length > 1 ? [path(drawing.length > 2 ? [...drawing, drawing[0]] : drawing)] : [])]) }
 export function finishDraw() {
@@ -264,6 +293,7 @@ const T = { in: ["Zoom in", '<path d="M12 5v14M5 12h14"/>'], out: ["Zoom out", '
 function toolbar() { $("#tools").innerHTML = Object.entries(T).map(([k, [l, d]]) => `<button data-t="${k}" title="${l}" aria-label="${l}" ${k === "globe" ? `aria-pressed="${!flat}"` : k === "layers" ? `aria-expanded="${!$("#layers").hidden}" aria-controls="layers"` : ""}>${svg(d)}</button>`).join("") }
 $("#tools").onclick = e => { const k = e.target.closest("button")?.dataset.t; if (k === "in") map.zoomIn(); if (k === "out") map.zoomOut(); if (k === "globe") toggleGlobe(); if (k === "layers") toggleLayers(); if (k === "replay") toggleReplay(); if (k === "focus") emit("focus") };
 export function toggleLayers(open = $("#layers").hidden) {
+  if (open && early()) return;
   const p = $("#layers"); p.hidden = !open; $("[data-t=layers]")?.setAttribute("aria-expanded", open); if (!open) return $("[data-t=layers]")?.focus();
   const ids = map.getStyle().layers.map(l => l.id); p.innerHTML = `<h2>Map layers</h2>` + Object.entries(LAYERS).filter(([k]) => !k.endsWith("-") || ids.some(i => i.startsWith(k))).map(([k, [l]]) => `<label><input type="checkbox" data-l="${k}" ${on[k] ? "checked" : ""}>${l}</label>`).join(""); $("input", p).focus();
 }
@@ -271,6 +301,7 @@ $("#layers").onchange = e => setLayer(e.target.dataset.l, e.target.checked);
 
 /* ---------------------------------------------------------------- replay */
 export function toggleReplay() {
+  if (early()) return;
   const el = $("#replay"); if (!el.hidden) return stopReplay(); el.hidden = false; $("#legend").hidden = true; const t = now() - 6 * 3600;
   el.innerHTML = `<label>From (UTC)<input type="datetime-local" id="r-t" value="${new Date(t * 1000).toISOString().slice(0, 16)}"></label><label>Length<select id="r-h">${opts({ 1: "1 hour", 3: "3 hours", 6: "6 hours", 12: "12 hours", 24: "24 hours" }, 6)}</select></label><button class="primary" id="r-go">Load this view</button><button id="r-x">Exit replay</button>`;
   $("#r-x").onclick = stopReplay; $("#r-t").focus();

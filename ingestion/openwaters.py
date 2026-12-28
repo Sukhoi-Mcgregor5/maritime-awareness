@@ -9,23 +9,26 @@ import json
 import logging
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 
 import httpx
 import websockets
 
 from config import settings
+from ingestion import fetch
 from ingestion.ais import parse
 
 log = logging.getLogger("openwaters")
 HOST = "ais.openwaters.io"
+STREAM = f"wss://{HOST}/v1/stream"
 UA = "maritime-awareness/2.0" + (f" ({settings.ais_contact})" if settings.ais_contact else "")
 _http = httpx.Client(base_url=f"https://{HOST}/v1", headers={"User-Agent": UA}, timeout=12)
-_lock, _calls, _cache = threading.Lock(), {"area": deque(), "track": deque(), "any": deque()}, {}
+_lock, _calls, _cache = threading.Lock(), {"area": deque(), "track": deque(), "any": deque()}, OrderedDict()
 SWEEP = 900       # seconds; keeps the average below the 20 messages a second each stream may use
 _LIMIT = {"area": 15, "track": 10, "any": 90}
 _held = {"until": 0.0}      # refused until then: asking again during a hold only lengthens it
+CACHE = 2 << 20             # bytes of answers kept for a few minutes; as Python objects they take several times that
 
 
 class Busy(Exception):
@@ -42,18 +45,24 @@ def _get(path, params, kind="any", ttl=60):
             while q and now - q[0] > 60: q.popleft()
             if len(q) >= _LIMIT[k]: raise Busy("Too many lookups this minute, try again shortly")
         for k in {kind, "any"}: _calls[k].append(now)
-        if len(_cache) > 300: _cache.clear()
-    r = _http.get(path, params=params)
+    r = fetch.get(path, _http, limit=6 << 20, seconds=30, params=params)
     if r.status_code == 429:
-        after = r.headers.get("retry-after", "")
-        _held["until"] = time.time() + (min(7200, int(after)) if after.isdigit() else 60) + 5
+        hold(r.headers)
         raise Busy("The position network asked us to wait")
     if r.status_code == 404: data = None
     else:
         r.raise_for_status()
         data = r.json()
-    with _lock: _cache[key] = (now, data)
+    with _lock:
+        _cache.pop(key, None); _cache[key] = (now, data, len(r.content) + 200)
+        while _cache and (now - next(iter(_cache.values()))[0] > 300 or sum(c[2] for c in _cache.values()) > CACHE): _cache.popitem(last=False)
     return data
+
+
+def hold(headers):
+    """Refused: stay away as long as we are told, on every connection."""
+    after = headers.get("retry-after", "")
+    _held["until"] = time.time() + (min(7200, int(after)) if after.isdecimal() else 60) + 5
 
 
 def stamp(s) -> int:
@@ -102,11 +111,19 @@ async def stream(boxes, follow, on_message, on_state, changed: asyncio.Event | N
     """Hold one connection. Every SWEEP seconds ask it for the state of all ships in the boxes, then listen only to
     the ships follow() names, until the next sweep. A continuous area stream would deliver thousands of tiny packets
     an hour, whose acknowledgements alone exceed the server's free monthly traffic."""
-    backoff = 5
+    backoff, bad = 5, 0
     await asyncio.sleep(delay)
 
     def handle(raw):
-        e = json.loads(raw)
+        """1 for a ship report. One that cannot be read is skipped: it would come again in every sweep and end each connection."""
+        nonlocal bad
+        try: return take(json.loads(raw))
+        except Exception as e:
+            if bad % 1000 == 0: log.warning("report skipped (%s: %s), %d so far", type(e).__name__, str(e)[:100], bad)
+            bad += 1
+            return 0
+
+    def take(e):
         if e["type"] == "error": log.warning("stream: %s", str(e)[:300])
         if e["type"] != "event": return 0
         on_state(True, "")
@@ -140,8 +157,12 @@ async def stream(boxes, follow, on_message, on_state, changed: asyncio.Event | N
             except TimeoutError: pass
 
     while True:
+        if (left := _held["until"] - time.time()) > 0:
+            on_state(False, "The position network asked us to wait")
+            await asyncio.sleep(min(left, 7200))
+            continue
         try:
-            async with websockets.connect(f"wss://{HOST}/v1/stream", user_agent_header=UA, open_timeout=30, max_queue=4096, max_size=2**22, ping_interval=55, ping_timeout=40) as ws:
+            async with websockets.connect(STREAM, user_agent_header=UA, open_timeout=30, max_queue=4096, max_size=2**22, ping_interval=55, ping_timeout=40) as ws:
                 while True:
                     due = time.monotonic() + SWEEP
                     await sweep(ws)
@@ -150,6 +171,7 @@ async def stream(boxes, follow, on_message, on_state, changed: asyncio.Event | N
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if isinstance(e, websockets.exceptions.InvalidStatus) and e.response.status_code == 429: hold(e.response.headers)
             on_state(False, f"{type(e).__name__}: {e}"[:200])
             log.warning("stream down (%s: %s), retry in %ds", type(e).__name__, e, backoff)
         await asyncio.sleep(backoff)

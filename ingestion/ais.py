@@ -9,7 +9,22 @@ MESSAGES = ["PositionReport", "StandardClassBPositionReport", "ExtendedClassBPos
 
 
 def _text(s):
-    return " ".join((s or "").replace("@", " ").split())
+    return " ".join(s.replace("@", " ").split()) if isinstance(s, str) else ""
+
+
+def sane(r: dict) -> dict | None:
+    """The report with impossible values removed, None when no use is left. Every ship goes into one packed answer, so a single
+    impossible number from any feed would take the map away from everybody."""
+    def num(k, lo, hi, other=None):
+        x = r.get(k)
+        return x if type(x) in (int, float) and lo <= x <= hi else other          # not-a-number fails both comparisons
+    if type(r["mmsi"]) is not int or not 0 < r["mmsi"] < 10**9 or type(r["ts"]) is not int or r["ts"] < 0: return None
+    out = r | {"name": _text(r["name"])[:40]}
+    if r["kind"] == "pos":
+        out |= {"lat": num("lat", -90, 90), "lon": num("lon", -180, 180), "sog": num("sog", 0, 102.2), "cog": num("cog", 0, 360), "hdg": num("hdg", 0, 360), "nav": num("nav", 0, 15)}
+        return out if out["lat"] is not None and out["lon"] is not None else None
+    for k in ("callsign", "dest", "eta"): out[k] = _text(r.get(k))[:40]
+    return out | {"imo": int(num("imo", 0, 2**30, 0)), "type": int(num("type", 0, 10, 0)), "length": num("length", 0, 1022, 0), "beam": num("beam", 0, 126, 0), "draught": num("draught", 0, 25.5, 0)}
 
 
 def _dims(d):

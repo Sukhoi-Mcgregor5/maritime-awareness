@@ -14,14 +14,17 @@ from functools import lru_cache
 from config import settings
 from database import db
 from ingestion import openwaters
+from ingestion.ais import sane
 from detection import risk
 from ontology.geo import in_box, nm
+from ontology.entities import match_kind, merge_listings
 from ontology.models import AREAS, Vessel, valid_imo
 
 log = logging.getLogger("fleet")
 POINT = struct.Struct("<IiiHH")      # ts, lat*1e5, lon*1e5, sog*10, cog*10 (65535 = unknown)
 LIVE = struct.Struct("<IiiHHBBH")    # mmsi, lat, lon, sog*10, heading, type, risk, age in minutes
 BUCKET = 900
+MOST = 60000                         # ships held at once, three times the usual number: false identities are free to broadcast and memory is not
 
 
 def pack(ts, lat, lon, sog, cog):
@@ -81,15 +84,16 @@ class Fleet:
         for v in list(self.v.values()): v.events, v.grade = found.get(v.mmsi, (None, None))
 
     def set_listings(self, rows):
+        rows = merge_listings(rows)          # one record per ship, whichever authorities list it
         by_id = {r["id"]: r for r in rows}
         self.listings = self.listings | by_id             # threads may be reading: never let an index point at a missing row
-        self.l_imo, self.l_mmsi = {r["imo"]: r["id"] for r in rows if r["imo"]}, {r["mmsi"]: r["id"] for r in rows if r["mmsi"]}
+        self.l_imo, self.l_mmsi = {r["imo"]: r["id"] for r in rows if r["imo"]}, {m: r["id"] for r in rows for m in r["numbers"]}
         self.listings = by_id
         for v in list(self.v.values()): self.rescore(v)
 
     def match(self, v):
-        """Listing for a vessel. IMO is firm; MMSI is firm only if the name agrees (MMSIs get reassigned)."""
-        if v.imo and (r := self.listings.get(self.l_imo.get(v.imo))): return r | {"match": "imo"}
+        """Listing for a vessel. IMO is firm unless the sender is plainly another ship; MMSI is firm only if the name agrees (MMSIs get reassigned)."""
+        if v.imo and (r := self.listings.get(self.l_imo.get(v.imo))): return r | {"match": match_kind(v, r, self.v.get(self.by_imo.get(v.imo)))}
         if r := self.listings.get(self.l_mmsi.get(v.mmsi)):
             if v.imo and r["imo"] and v.imo != r["imo"] and valid_imo(v.imo):
                 return None          # same MMSI, provably a different hull
@@ -101,7 +105,7 @@ class Fleet:
     def rescore(self, v):
         m = self.match(v)
         v.listing = m["id"] if m else None
-        v.risk, factors = risk.score(v, m, self.exposure.get(v.imo) if v.imo else None)
+        v.risk, factors = risk.score(v, m, self.exposure.get(v.imo) if v.imo and not (m and m["match"] == "imo?") else None)
         return m, factors
 
     # ---------------------------------------------------------------- live feed
@@ -126,12 +130,14 @@ class Fleet:
         return on_message, on_state
 
     def on_message(self, r, src="test"):
+        if not (r := sane(r)): return
         now = r["ts"]          # when the ship was heard; feeds can lag by minutes
         wall = int(time.time())
         if now > wall + 300: return
         self.total += 1
         v = self.v.get(r["mmsi"])
         if v is None:
+            if len(self.v) >= MOST: return
             v = self.v[r["mmsi"]] = Vessel(r["mmsi"])
             v.first_seen = now
             self.rescore(v)
