@@ -532,3 +532,11 @@ def test_a_small_boat_using_a_tankers_number_is_unconfirmed(f):
         f.on_message(static(273000002, T0, 9241061, name="SHADOW")); f.on_message(pos(273000002, T0 + 60, *MID, sog=0)); f.v[273000002].risk = 90
         return f.engine._listed_near([MID], f.v[273000001], T0, T0 + 600)
     assert run(lambda: near(1)) is None                                      # a high score is not a sanction
+
+
+def test_an_alert_dated_in_the_past_is_still_picked_up():
+    from api.data import alerts_query
+    ids = [db.write("INSERT INTO alerts(ts,type,severity,title,details,status) VALUES(?,'dark',1,'x','{}','open')", (t,)) for t in (T0 + 900, T0 - 9000)]
+    got = {r["id"] for r in db.read("SELECT id FROM alerts ORDER BY id DESC LIMIT 2")}; first, late = sorted(got)
+    assert [x["id"] for x in alerts_query(after=first)["items"]] == [late]
+    db.write("DELETE FROM alerts WHERE id IN (?,?)", (first, late))

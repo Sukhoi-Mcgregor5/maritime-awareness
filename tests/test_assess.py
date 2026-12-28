@@ -340,3 +340,12 @@ def test_analyst_leaves_private_people_out_and_flags_invented_evidence(web, ship
     assert "A CAPTAIN" not in said and "A LISTED OWNER" in said
     script += [Stream("It went dark [AIS-441].")]
     assert "AIS-441 did not appear" in c.post("/analyst", json={"messages": [{"role": "user", "content": "x"}]}).text
+
+
+def test_an_alert_without_a_position_does_not_stop_the_board():
+    from detection import assess
+    now = int(time.time())
+    db.write("INSERT INTO alerts(ts,type,severity,mmsi,mmsi2,title,details,status) VALUES(?,'sts',2,511999001,511999002,'x','{}','open')", (now - 60,))
+    db.write("INSERT INTO alerts(ts,type,severity,mmsi,title,details,status) VALUES(?,'loiter',2,511999001,'x','{\"to\": 5}','open')", (now - 50,))
+    try: assert isinstance(assess.candidates(assess.around(0)), list)
+    finally: db.write("DELETE FROM alerts WHERE mmsi=511999001"); assess.around(0)

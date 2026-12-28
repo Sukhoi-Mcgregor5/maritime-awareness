@@ -2,7 +2,9 @@
 
 import csv
 import io
+import logging
 import re
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -16,6 +18,7 @@ from ingestion import geoip
 
 IDLE = 1800                                    # a longer silence ends the visit
 _lock = threading.RLock()
+log = logging.getLogger("access")
 _open: dict[str, dict] = {}                    # session key -> current visit
 _refused: deque = deque()                      # times of refused-sign-in messages, capped per hour
 _told: dict[str, float] = {}
@@ -75,6 +78,12 @@ def refused(name: str, request: Request, blocked=False):
     notify.send(f"Maritime: {'sign-ins blocked for 15 minutes after repeated failures' if blocked else 'wrong password'} ({who})\n{_where(ip)}\n{dev}, IP {ip}" + ("\nMore refused sign-ins in the next hour will only be listed under Access" if last else ""))
 
 
+def _try(fn, *a):
+    """On a full or busy disk the visit goes unrecorded; people who are signed in can still read."""
+    try: return fn(*a)
+    except sqlite3.OperationalError as e: log.error("visit not recorded: %s", e)
+
+
 def touch(user: str, request: Request, session: str):
     """Called on every signed-in request. Extends the visit, or starts a new one after a break or in another place."""
     now, ip = time.time(), request.client.host if request.client else ""
@@ -90,12 +99,13 @@ def touch(user: str, request: Request, session: str):
         if v and now - v["last"] < IDLE and not moved:
             v["last"] = now
             if now - v["saved"] >= 60:
-                db.write("UPDATE access SET last=? WHERE id=?", (int(now), v["id"])); v["saved"] = now
+                v["saved"] = now
+                _try(db.write, "UPDATE access SET last=? WHERE id=?", (int(now), v["id"]))
             return
         ip, dev = client(request)
         new_ip = not db.read("SELECT 1 FROM access WHERE user=? AND ip=? AND event IN ('login','return') LIMIT 1", (user["name"], ip))
         if len(_open) > 2000: _open.clear()
-        _open[session] = {"id": record("return", user["name"], ip, dev, session), "ip": ip, "last": now, "saved": now}
+        _open[session] = {"id": _try(record, "return", user["name"], ip, dev, session), "ip": ip, "last": now, "saved": now}
     if user["role"] != "admin" or new_ip:
         notify.send(f"Maritime: {user['name']} is back" + (" from a new address" if new_ip else "") + f"\n{_where(ip)}\n{dev}, IP {ip}")
 

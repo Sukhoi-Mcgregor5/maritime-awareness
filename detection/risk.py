@@ -55,6 +55,6 @@ def score(v, listing: dict | None = None, exposure: dict | None = None):
     if v.type in (1, 2) and v.static_ts and v.klass == "A":
         if v.imo:
             if not valid_imo(v.imo): f.append([8, "Invalid IMO number broadcast"])
-        elif v.length >= 50: f.append([5, "No IMO number broadcast"])         # smaller ships need none
+        elif (v.length or 0) >= 50: f.append([5, "No IMO number broadcast"])         # smaller ships need none
     f = sorted(f + behaviour(v.events, v.grade, time.time()), key=lambda x: -x[0])
     return min(100, sum(x[0] for x in f)), f

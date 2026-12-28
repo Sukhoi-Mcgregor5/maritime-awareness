@@ -32,14 +32,17 @@ def check(name):
     except Exception as e: bad = [str(e).split("\n")[0][:240], *sorted(set(faults))]
     results.append(not bad); print("ok  " if not bad else "FAIL", f"{name} ({time.time() - start:.1f} s)", *bad, sep="\n     " if bad else " ", flush=True)
 
-def listen(page):
+def listen(page, server=True):
+    if server: page.on("response", lambda r: faults.append(f"server error {r.status}: {r.url[len(BASE):][:120]}") if r.status >= 500 and r.url.startswith(BASE) else None)
     page.on("pageerror", lambda e: faults.append("page error: " + e.message[:300]))
     page.on("console", lambda m: faults.append(m.text[:300]) if m.text.startswith(("CSP", "UNHANDLED")) or "Content Security Policy" in m.text else None)
 
+BUSY = "[...document.querySelectorAll('.skeleton,[aria-busy=true]')].filter(e=>e.checkVisibility()&&!e.closest('.m-space')).map(e=>(e.closest('[id]')||e).id+' '+e.className).join('; ')"
 def settle(page, ms=700):
-    page.wait_for_timeout(ms)
-    try: page.wait_for_function("![...document.querySelectorAll('.skeleton,[aria-busy=true]')].some(e=>e.checkVisibility()&&!e.closest('.m-space'))", timeout=30000)
-    except Exception: raise AssertionError("something is still loading after 30 s: " + page.evaluate("[...document.querySelectorAll('.skeleton,[aria-busy=true]')].filter(e=>e.checkVisibility()).map(e=>(e.closest('[id]')||e).id+' '+e.className).join('; ')"))
+    page.wait_for_timeout(ms); end = time.time() + 30          # polled from here: waiting inside the page needs eval, which the CSP refuses
+    while busy := page.evaluate(BUSY):
+        if time.time() > end: raise AssertionError("still loading after 30 s: " + busy)
+        page.wait_for_timeout(250)
     if page.evaluate("window.__x"): raise AssertionError("text from the database ran as a script")
     over = page.evaluate("document.documentElement.scrollWidth-innerWidth")
     if over > 0: raise AssertionError(f"the page is {over} px wider than the window")
@@ -50,10 +53,10 @@ with sync_playwright() as p:
     r = c.request.post(BASE + "/api/login", data={"username": USER, "password": PW}); assert r.ok, "Could not sign in"
     g = c.new_page(); listen(g); go = lambda js: g.evaluate(js)
     with check("start"): g.goto(BASE); g.wait_for_selector("#board .ship, #board .empty", timeout=40000); settle(g)
-    ships = [v["mmsi"] for v in c.request.get(BASE + "/api/vessels?sort=risk&limit=8").json()["items"]] if isinstance(c.request.get(BASE + "/api/vessels?sort=risk&limit=8").json(), dict) else [v["mmsi"] for v in c.request.get(BASE + "/api/vessels?sort=risk&limit=8").json()]
+    found = c.request.get(BASE + "/api/vessels?sort=risk&limit=8").json(); ships = [v["mmsi"] for v in (found["items"] if isinstance(found, dict) else found)]
     panels = go("import('/static/panels.js').then(m=>[" + ",".join(f"['{k}',m.allowed('{k}')]" for k in PANELS) + "].filter(x=>x[1]).map(x=>x[0]))")
     for k in panels:
-        with check("panel " + k): go(f"import('/static/panels.js').then(m=>m.show('{k}'))"); settle(g)
+        with check("panel " + k): go(f"import('/static/panels.js').then(m=>m.show('{k}'))"); settle(g); assert go("import('/static/core.js').then(m=>m.S.view)") == k, "the panel did not open"
     for t in TABS:
         with check("ship tab " + t): go(f"import('/static/file.js').then(m=>{{m.openShip({ships[0]},true,{{t:'{t}'}})}})"); settle(g)
     with check("rapid ship and tab switching"):
@@ -67,7 +70,7 @@ with sync_playwright() as p:
         with check("bad address #" + h): q = c.new_page(); listen(q); q.goto(BASE + "/#" + h); q.wait_for_timeout(1500); settle(q); q.close()
     for name, how in {"500": lambda r: r.fulfill(status=500, json={"detail": "x"}), "403": lambda r: r.fulfill(status=403, json={"detail": "Not allowed"}), "429": lambda r: r.fulfill(status=429, json={"detail": "Too many requests"}), "broken JSON": lambda r: r.fulfill(status=200, content_type="application/json", body="{\"a\":"), "offline": lambda r: r.abort()}.items():
         with check("every request answers " + name):
-            only = lambda r: r.fallback() if r.request.url.endswith("/api/me") else how(r); q = c.new_page(); listen(q); q.goto(BASE); q.wait_for_timeout(1500); q.route("**/api/**", only)
+            only = lambda r: r.fallback() if r.request.url.endswith("/api/me") else how(r); q = c.new_page(); listen(q, False); q.goto(BASE); q.wait_for_timeout(1500); q.route("**/api/**", only)
             for k in panels: q.evaluate(f"import('/static/panels.js').then(m=>m.show('{k}'))"); q.wait_for_timeout(250)
             for t in TABS: q.evaluate(f"import('/static/file.js').then(m=>{{m.openShip({ships[1]},true,{{t:'{t}'}})}})"); q.wait_for_timeout(250)
             settle(q, 1500); text = q.inner_text("body"); q.close()

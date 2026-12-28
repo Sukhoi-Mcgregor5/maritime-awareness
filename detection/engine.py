@@ -28,6 +28,9 @@ WAITING = 4             # this many stops nearby make a place a known waiting ar
 HABIT = 3               # this many other ships lost at the same spot within two days make it a hole in reception
 JAM_NM, JAM_SHIPS = 60, 3
 STALE = {1: 3, 2: 7, 3: 30, 4: 30}      # days an unattended alert stays open, by severity
+def span(s) -> str: return f"{s // 60:.0f} min" if s < 7200 else f"{s / 3600:.0f} h"
+
+
 RULES = 2               # raise to look again at open alerts after changing the rules
 STATED = (1, 5, 6)      # at anchor, moored, aground: the ship says it is stopped
 
@@ -391,7 +394,7 @@ class Engine:
         g = self.gaps[v.mmsi]
         g["told"] = True
         g["facts"]["expected"] = [round(x, 3) for x in p[-1][1:]]
-        self.raise_alert("dark", v, 1, f"Silent {(now - g['ts']) // 60} min while under way at {g['sog']:.0f} kn where ships are normally heard", g["facts"], cooldown=24 * 3600)
+        self.raise_alert("dark", v, 1, f"Silent {span(now - g['ts'])} while under way at {g['sog']:.0f} kn where ships are normally heard", g["facts"], cooldown=24 * 3600)
 
     def _matters(self, v):
         """Merchant ships of 90 m and more, sea-going fishing vessels, and anything already of interest. Smaller craft drop out all the time."""
@@ -477,7 +480,7 @@ class Engine:
         small, large = sorted((v.length, w.length))
         if usual and not hot: return
         supply = small < 110 and large > small * 1.3
-        self.raise_alert("sts", v, 1 if supply or usual else 2, f"Alongside {w.name or w.mmsi} for {(now - p[0]) // 60} min, {shore_nm(v.lat, v.lon)} NM offshore",
+        self.raise_alert("sts", v, 1 if supply or usual else 2, f"Alongside {w.name or w.mmsi} for {span(now - p[0])}, {shore_nm(v.lat, v.lon)} NM offshore",
                          {"since": p[0], "with": w.name, "with_type": TYPES[w.type], "with_risk": w.risk, "shore_nm": shore_nm(v.lat, v.lon), "distance_nm": round(p[2], 2),
                           "note": "The smaller ship is of a usual size for a bunker or supply tanker" if supply else "At a known waiting area, where transfers are routine; raised because a listed ship is involved" if usual
                           else "Steady separation outside known waiting areas. Transfers at sea are legal unless the cargo or a party is not."}, other=w, cooldown=3 * 86400)
@@ -622,9 +625,11 @@ class Engine:
             await asyncio.to_thread(db.set, "lost_spots", self.spots)
 
     async def run(self):
-        try: await self.prepare()
-        except Exception: log.exception("could not prepare")
+        tries = 3                      # a disk that was full or busy for a moment must not leave us without a baseline until the next restart
         while True:
+            if tries:
+                try: await self.prepare(); tries = 0
+                except Exception: log.exception("could not prepare"); tries -= 1
             await asyncio.sleep(180)
             try:
                 now = int(time.time())

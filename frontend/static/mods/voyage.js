@@ -100,7 +100,7 @@ export async function render(el, v, ctx) {
   el.onclick = e => {
     const b = e.target.closest("button"); if (!b) return;
     if (b.dataset.open) return ctx.open(+b.dataset.open, true);
-    if (b.dataset.go) { const c = d.calls[+b.dataset.go]; move(ctx, { center: [c.lon, c.lat], zoom: Math.max(ctx.map.getZoom(), 9) }) }
+    if (b.dataset.go && ctx.map) { const c = d.calls[+b.dataset.go]; move(ctx, { center: [c.lon, c.lat], zoom: Math.max(ctx.map.getZoom(), 9) }) }
     if ("route" in b.dataset) { const xs = unwrap(d.destination.path), lo = xs.map(p => p[0]), la = xs.map(p => p[1]); ctx.map?.fitBounds([[Math.min(...lo), Math.min(...la)], [Math.max(...lo), Math.max(...la)]], { padding: { top: 70, bottom: 70, left: 60, right: matchMedia("(max-width:760px)").matches ? 60 : 440 }, duration: calm() ? 0 : 900, maxZoom: 9 }) }
   };
 }

@@ -30,11 +30,12 @@ def _get(host, path, params):
         if len(_cache) > 400: _cache.clear()
     try:
         r = fetch.get(f"https://{host}{path}", _http, limit=1 << 20, seconds=20, params=params)
+        if r.status_code in (400, 404): return None          # nothing for this place; the service itself is fine
         r.raise_for_status()
         d = r.json()
     except Exception as e:
         log.info("weather lookup failed: %s", type(e).__name__)
-        if not (isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 404)): _down[host] = time.time() + 60
+        _down[host] = time.time() + 60
         return None
     with _lock: _cache[key] = (now, d)
     return d

@@ -28,7 +28,8 @@ export const openShip = guard(async (m, fly, { t, push = true, focus = true } = 
 const recent = v => store.set("recent", [{ mmsi: v.mmsi, name: v.name, type: v.type, flag: v.flag }, ...store.get("recent", []).filter(x => x.mmsi !== v.mmsi)].slice(0, 6));
 export function closeFile(push = true) {
   if (!S.sel) return; const inside = $("#right").contains(document.activeElement); life.abort(); cleanup(); S.sel = null; strip = null; $("#right").hidden = true; document.body.classList.remove("has-file"); drawTrack([]); cursor(null); mark(null); address(push); emit("ship", null);
-  if (inside) (from?.isConnected && from !== document.body ? from : S.map?.getCanvas())?.focus({ preventScroll: true });
+  const row = from?.isConnected ? from : from && $$("button,[data-v]").find(e => e.dataset.v && e.dataset.v === from.dataset?.v && e.checkVisibility());      // the list may have been redrawn meanwhile
+  if (inside) (row && row !== document.body ? row : S.map?.getCanvas())?.focus({ preventScroll: true });
 }
 export const step = d => { if (strip) { const i = TABS.findIndex(x => x[0] === strip.current); strip.select(TABS[(i + d + TABS.length) % TABS.length][0], true) } };
 const X = svg('<path d="M6 6l12 12M18 6L6 18"/>');

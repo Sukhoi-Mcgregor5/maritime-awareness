@@ -98,6 +98,7 @@ class Around:
         return len(seen)
 
     def at_anchor(self, lat, lon, me, radius=6):
+        if lat is None or lon is None: return 0
         return sum(1 for i in (-1, 0, 1) for j in (-1, 0, 1) for m, a, o in self.anchored.get((int(lat) + i, int(lon) + j), ()) if m != me and nm(lat, lon, a, o) <= radius)
 
 
@@ -343,7 +344,7 @@ def weigh(c: dict) -> dict:
     for a in al:
         i, d = f"AIS-{a['id']}", a["details"]
         after = f". It was silent for {d['gap_hours']:.1f} h in all and reappeared {d['moved_nm']:.0f} NM away" if a["type"] == "dark" and d.get("gap_hours") and d.get("moved_nm") is not None else ""
-        if a["type"] == "sts" and a["mmsi2"] == c["mmsi"]: a = a | {"title": re.sub(r"^Alongside .+? for (?=\d+ min)", f"Alongside {(c['partners'].get(a['mmsi']) or {}).get('name') or a['mmsi']} for ", a["title"])}      # stored from the other ship's side
+        if a["type"] == "sts" and a["mmsi2"] == c["mmsi"]: a = a | {"title": re.sub(r"^Alongside .+? for (?=\d+ (?:min|h))", f"Alongside {(c['partners'].get(a['mmsi']) or {}).get('name') or a['mmsi']} for ", a["title"])}      # stored from the other ship's side
         L.cite(i, a["type"], a["ts"], f"{ALERT_TYPES.get(a['type'], a['type'])}: {a['title']}{after}", "Automated alert on AIS" if a["type"] not in ("absent", "exposure") else "Automated alert", None, "inferred", lat=a["lat"], lon=a["lon"], alert=a["id"])
         other = c["partners"].get((a["mmsi2"] if a["mmsi"] == c["mmsi"] else a["mmsi"]) if a["mmsi2"] else None)
         if a["type"] not in W: continue
@@ -606,7 +607,8 @@ def candidates(ctx: Around) -> list[tuple]:
     now, ev, seen = int(time.time()), {}, {}
     for a in db.read("SELECT id,ts,type,mmsi,mmsi2,lat,lon,title,details,disposition,updated,ended FROM alerts WHERE ts>? AND mmsi IS NOT NULL", (now - WINDOW,)):
         a["details"] = json.loads(a["details"] or "{}")
-        w = 5 if a["type"] == "distress" and now - a["ts"] < 86400 and not a["disposition"] else residual(a, ctx)[0]
+        try: w = 5 if a["type"] == "distress" and now - a["ts"] < 86400 and not a["disposition"] else residual(a, ctx)[0]
+        except Exception: log.exception("could not weigh alert %s", a["id"]); continue          # one odd record must not cost every ship its assessment
         for m in (a["mmsi"], a["mmsi2"]):
             if m: ev.setdefault(m, {}).setdefault(a["type"], []).append(w); seen[m] = max(seen.get(m, 0), a["updated"] or a["ts"])
     sat = {x["mmsi"]: x["i"] for x in db.read("SELECT mmsi,max(id) i FROM space_checks WHERE ts>? GROUP BY mmsi", (now - 14 * 86400,))}

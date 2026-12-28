@@ -40,7 +40,7 @@ export async function api(p, opt = {}) {
   const timer = setTimeout(() => { late = true; quit() }, o.method && o.method !== "GET" ? 180e3 : 60e3); if (o.signal?.aborted) quit(); o.signal?.addEventListener("abort", quit, { once: true });
   try { r = await fetch("/api" + p, { ...o, signal: stop.signal }) } catch (e) { if (late) throw Error("The server is taking too long to answer. Try again in a moment."); if (e.name === "AbortError") throw e; throw Error("The server could not be reached. Check your connection.") } finally { clearTimeout(timer) }
   if (r.status === 401 && p !== "/login") { await signInAgain(); return api(p, opt) }
-  if (!r.ok) { const d = (await r.json().catch(() => ({}))).detail, e = Error(Array.isArray(d) ? d.map(x => `${x.loc?.at(-1)}: ${x.msg}`).join("; ") : d || `The server could not do this (error ${r.status}). Try again in a moment.`); e.status = r.status; throw e }
+  if (!r.ok) { const d = (await r.json().catch(() => ({}))).detail, e = Error(Array.isArray(d) ? d.map(x => `${x.loc?.at(-1)}: ${x.msg}`).join("; ") : r.status !== 500 && d || `The server could not do this (error ${r.status}). Try again in a moment.`); e.status = r.status; throw e }
   if (o.raw) return r; try { return await r.json() } catch (e) { if (e.name === "AbortError") throw e; throw Error("The server sent an answer that could not be read. Try again.") }
 }
 let asking = null;

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 VM=${VM:-jarvis} ZONE=${ZONE:-us-east1-b}
 umask 077
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-COPYFILE_DISABLE=1 tar --no-xattrs -czf "$t/app.tgz" --exclude __pycache__ --exclude .DS_Store api data deploy detection frontend ingestion ontology tools config.py database.py fleet.py main.py notify.py requirements.txt
+COPYFILE_DISABLE=1 tar --no-xattrs -czf "$t/app.tgz" --exclude __pycache__ --exclude .DS_Store api data deploy detection frontend ingestion ontology tools config.py database.py fleet.py main.py notify.py webhooks.py requirements.txt
 if [ "${1:-}" = --secrets ]; then
   grep -E '^(ANTHROPIC_API_KEY|AIS_CONTACT|ANALYST_[A-Z_]+)=' .env > "$t/env"
   if [ ! -f .credentials ]; then

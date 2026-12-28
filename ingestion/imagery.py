@@ -14,6 +14,7 @@ from datetime import datetime
 import httpx
 import numpy as np
 
+from ingestion import fetch
 from ontology.sensors import OPTICAL, RADAR
 
 log = logging.getLogger("imagery")
@@ -29,7 +30,7 @@ class Unavailable(Exception):
     """The imagery service did not answer usefully."""
 
 
-def _call(method, path, tries=2, **kw):
+def _call(method, path, tries=2, limit=16 << 20, headers=None, **kw):
     for n in range(tries):
         with _lock:
             now = time.time()
@@ -37,11 +38,11 @@ def _call(method, path, tries=2, **kw):
             if len(_calls) >= PER_MINUTE: raise Unavailable("Too many satellite requests this minute, try again shortly")
             _calls.append(now)
         try:
-            r = _http.request(method, path if path.startswith("https://") else BASE + path, **kw)
-            if r.status_code < 300: return r
+            with _http.stream(method, path if path.startswith("https://") else BASE + path, headers={"Accept-Encoding": "gzip"} | (headers or {}), **kw) as r:
+                if r.status_code < 300: return fetch.Answer(r, b"".join(fetch.pieces(r, limit, 90)))
             why = f"HTTP {r.status_code}"
             if r.status_code < 500 and r.status_code != 429: break
-        except httpx.HTTPError as e: why = type(e).__name__
+        except (httpx.HTTPError, fetch.TooMuch) as e: why = f"{type(e).__name__} {e}"[:120]
         if n + 1 < tries: time.sleep(3)
     log.info("imagery request failed: %s", why)
     raise Unavailable("The satellite picture service is not answering. Try again in a few minutes")
@@ -99,6 +100,18 @@ def tile_time(scene: dict) -> int:
     return t
 
 
+def _array(content: bytes, h: int, w: int) -> np.ndarray:
+    """The picture, if it has the size asked for. The size a file claims is checked first: numpy would set aside whatever memory it names."""
+    f = io.BytesIO(content)
+    try:
+        read = {(1, 0): np.lib.format.read_array_header_1_0, (2, 0): np.lib.format.read_array_header_2_0}[np.lib.format.read_magic(f)]
+        shape, _, kind = read(f)
+        if len(shape) != 3 or shape[1:] != (h, w) or not 0 < shape[0] <= 4 or kind.hasobject or kind.itemsize > 8: raise Unavailable("The satellite picture had an unexpected shape")
+        f.seek(0)
+        return np.load(f, allow_pickle=False)
+    except (ValueError, EOFError, OSError, KeyError, SyntaxError, TypeError): raise Unavailable("The satellite picture could not be read") from None
+
+
 def crop(scene: dict, box, w: int, h: int) -> np.ndarray:
     """(bands, h, w) for a (south, west, north, east) box. Radar: amplitudes of the two polarisations as float32, 0 where there is no data.
     Optical: near infrared, red, and scene classification as uint16."""
@@ -107,10 +120,8 @@ def crop(scene: dict, box, w: int, h: int) -> np.ndarray:
         b = scene["bands"]          # square roots fit one byte per pixel: a quarter of the download, with finer steps where the sea is dark
         q += [("assets", x) for x in b] + [("asset_as_band", "true"), ("expression", ";".join(f"{x}**0.5*{k}" for x, k in zip(b, (4, 8)))), ("rescale", "0,255")]
     else: q += [("assets", x) for x in ("B08", "B04", "SCL")]
-    r = _call("GET", f"/data/v1/item/bbox/{box[1]:.6f},{box[0]:.6f},{box[3]:.6f},{box[2]:.6f}/{w}x{h}.npy", params=q)
-    try: a = np.load(io.BytesIO(r.content), allow_pickle=False)
-    except (ValueError, EOFError, OSError): raise Unavailable("The satellite picture could not be read") from None
-    if a.ndim != 3 or a.shape[1:] != (h, w): raise Unavailable("The satellite picture had an unexpected shape")
+    r = _call("GET", f"/data/v1/item/bbox/{box[1]:.6f},{box[0]:.6f},{box[3]:.6f},{box[2]:.6f}/{w}x{h}.npy", params=q, limit=w * h * 32 + 4096)
+    a = _array(r.content, h, w)
     if scene["sensor"] != "radar": return a
     f = a.astype(np.float32)
     del r, a

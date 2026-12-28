@@ -6,10 +6,12 @@ import io
 import json
 import os
 import socketserver
+import sqlite3
 import tempfile
 import threading
 import time
 import tokenize
+from collections import deque
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -25,7 +27,7 @@ from fastapi.testclient import TestClient
 
 import main
 import webhooks
-from api import auth, data
+from api import access, auth, data
 from database import db
 from detection import assess, links
 from detection.engine import Engine
@@ -216,7 +218,7 @@ def test_every_client_survives_rubbish(web, monkeypatch, path):
 def test_lookup_answers_do_not_pile_up_in_memory(monkeypatch):
     """Three hundred long tracks, kept as they came, would take several hundred megabytes."""
     monkeypatch.setattr(openwaters, "_http", httpx.Client(base_url="https://x", transport=httpx.MockTransport(lambda q: httpx.Response(200, stream=httpx.ByteStream(b'{"a":"' + b"x" * 100000 + b'"}')))))
-    monkeypatch.setattr(openwaters, "_LIMIT", {"area": 999, "track": 999, "any": 999}); monkeypatch.setitem(openwaters._held, "until", 0)
+    monkeypatch.setattr(openwaters, "_calls", {k: deque() for k in openwaters._calls}); monkeypatch.setattr(openwaters, "_LIMIT", {"area": 999, "track": 999, "any": 999}); monkeypatch.setitem(openwaters._held, "until", 0)
     openwaters._cache.clear()
     for i in range(100): openwaters._get(f"/{i}", {})
     assert sum(c[2] for c in openwaters._cache.values()) <= openwaters.CACHE and 10 < len(openwaters._cache) < 25
@@ -307,6 +309,8 @@ def test_hard_work_queues_and_leaves_threads_free():
         quick = await call(edge, "/api/pulse")
         return quick, [r[0] for r in await asyncio.gather(*many)], edge
     quick, codes, edge = asyncio.run(go())
+    full = main.Edge(app); full.open["198.51.100.1"] = main.EACH
+    assert asyncio.run(call(full, "/api/pulse"))[0] == 429 and asyncio.run(call(full, "/healthz"))[0] == 200         # a refusal there would restart the app
     assert quick[0] == 200 and quick[1] < .04 and busy["most"] == 1 and codes.count(200) == 15 and codes.count(429) == 10 and not edge.open and not edge.heavy.locked()
 
 
@@ -363,3 +367,26 @@ def test_weather_is_left_alone_for_a_while_after_a_failure(monkeypatch):
     for i in range(10): assert weather.series(i, i) == []
     assert len(n) == 2                  # one for each of the two services
     weather._down.clear()
+
+
+def test_reading_works_while_nothing_can_be_saved(client, monkeypatch):
+    """On a full disk the access log cannot be extended, which must not lock out everyone who is signed in."""
+    real = db.write
+    def full(sql, *a, **k):
+        if "access" in sql: raise sqlite3.OperationalError("database or disk is full")
+        return real(sql, *a, **k)
+    monkeypatch.setattr(db, "write", full)
+    access._open.clear(); assert client.get("/api/pulse").status_code == 200              # the visit is known, its end cannot be saved
+    real("DELETE FROM access"); access._open.clear(); assert client.get("/api/pulse").status_code == 200      # a new visit cannot be recorded
+
+
+def test_preparation_is_tried_again(monkeypatch):
+    f, n, real = Fleet(), [], asyncio.sleep
+    e = f.engine = Engine(f)
+    async def prepare(): n.append(1); raise sqlite3.OperationalError("database is locked")
+    async def nap(s): await real(0)
+    monkeypatch.setattr(e, "prepare", prepare); monkeypatch.setattr("detection.engine.asyncio.sleep", nap)
+
+    async def go(): t = asyncio.create_task(e.run()); await real(.3); t.cancel()
+    asyncio.run(go())
+    assert len(n) == 3

@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from api.auth import current, need
+from api.reply import Route
 from config import settings
 from database import audit, db
 from detection import space
@@ -17,7 +18,7 @@ from fleet import fleet
 from ingestion import imagery
 
 log = logging.getLogger("space")
-router = APIRouter(tags=["space"], dependencies=[Depends(current)])
+router = APIRouter(route_class=Route, tags=["space"], dependencies=[Depends(current)])
 _checks: deque = deque()
 PER_MINUTE = 10
 _one = asyncio.Semaphore(2)          # pictures are the largest thing this process holds in memory

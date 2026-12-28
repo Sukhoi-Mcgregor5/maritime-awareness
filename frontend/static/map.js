@@ -77,6 +77,7 @@ let flat = store.get("flat", false);
 const early = () => map?.ready ? false : (toast("The map is still loading"), true);
 export function toggleGlobe() { if (early()) return; flat = !flat; store.set("flat", flat); map.setProjection(PROJ()); toolbar(); if (!flat && map.getZoom() > 5.5) toast("The globe shows when you zoom out") }
 
+const KEY = [["ship", "Ship under way, pointing along its heading"], ["dot", "Ship not moving, or without a heading"], ["ring", "Risk score of 50 or more"], ["ring warn", "Radio number (MMSI) on a sanctions or watch list"], ["dia", "Alert: red is critical, orange high, amber medium, grey low"]];
 export const LAYERS = { world: ["Ships worldwide", 1], alerts: ["Open alerts", 1], ranked: ["Ships of interest", 1], vectors: ["Course ahead (15 min, zoom in)", 1], areas: ["Analysed areas, tinted by activity", 1], night: ["Day and night", 1], zones: ["Monitored zones", 1], "space-": ["Satellite findings", 1], "signals-": ["News and incidents", 1], hazards: ["Storms and hazards", 1], interference: ["Suspected GNSS interference", 1], cables: ["Submarine cables (indicative)", 0], eez: ["Maritime boundaries (EEZ)", 0], seamarks: ["Sea marks (zoom in)", 0] };
 const on = { ...Object.fromEntries(Object.entries(LAYERS).map(([k, v]) => [k, !!v[1]])), ...store.get("layers", {}) };
 const image = (w, f) => { const k = document.createElement("canvas"); k.width = k.height = w; const x = k.getContext("2d"); x.translate(w / 2, w / 2); x.lineJoin = "round"; f(x); return x.getImageData(0, 0, w, w) };
@@ -195,7 +196,7 @@ async function ask({ url, type }, { signal }) {
   fails = 0; good = Date.now(); if (json) d = { ...d, tiles: (d.tiles || []).map(t => t.replace(/^https:/, "ships:")) };
   kept.delete(real); kept.set(real, { at: good, d }); if (kept.size > 60) kept.delete(kept.keys().next().value); return give(d);
 }
-listen("world", h => { const el = $("#paused"); el.hidden = !h || !on.world; if (h) el.textContent = `${h.why === "asked" ? "The worldwide ship network asked for a pause" : "The worldwide ship network is not answering"}. Trying again at ${utc(h.until / 1000).slice(11, 16)} UTC. The analysed areas still work.` });
+listen("world", h => { const el = $("#paused"); el.hidden = !h || !on.world; if (h) el.textContent = `${h.why === "asked" ? "The worldwide ship network asked for a pause" : "The worldwide ship network is not answering"}. Trying again at ${utc(h.until / 1000).slice(11, 16)} UTC.${S.pulse.lost || S.pulse.lag == null || S.pulse.lag >= 1500 ? "" : " The analysed areas still work."}` });
 
 /* World tiles: hide ships the server also tracks, so each appears once. */
 let worldGroup, worldBase; const worldSeen = new Map();
@@ -212,12 +213,12 @@ function dedupe() {
 function worldFilter() { if (!worldBase) return; const off = ["literal", [...hidden]]; for (const [l, b] of Object.entries(worldBase)) { const f = ["all", b === true ? ["literal", true] : b, ["!", ["in", worldGroup, off]]], k = JSON.stringify(f); if (worldFilter[l] !== k) { worldFilter[l] = k; map.setFilter(l, f) } } for (const l of [...Object.keys(worldBase), "w-names", "w-listed"]) { const v = on.world && !replay && (!onlyRisk || l === "w-listed") ? "visible" : "none"; if ((map.getLayoutProperty(l, "visibility") || "visible") !== v) map.setLayoutProperty(l, "visibility", v) } }
 
 /* ---------------------------------------------------------------- alerts */
-export const alerts = new Map(); let since = 0;
+export const alerts = new Map(); let newest = 0;
 /* Holds open alerts. After the first load only new ones are fetched; "fresh" reloads everything (after triage). */
 export const loadAlerts = guard(async (fresh, late) => {
-  if (fresh) since = 0; const q = `/alerts?status=open&limit=500&since=${since}`, first = !since, got = await Promise.all([api(q), first ? api(q + "&min_severity=3") : { items: [] }]), a = got.flatMap(r => r.items); if (first) alerts.clear();   // the newest 500 may leave out older severe ones
+  if (fresh) newest = 0; const q = `/alerts?status=open&limit=500&after=${newest}`, first = !newest, got = await Promise.all([api(q), first ? api(q + "&min_severity=3") : { items: [] }]), a = got.flatMap(r => r.items); if (first) alerts.clear();   // the newest 500 may leave out older severe ones
   if (late && !a.some(x => x.id === late)) { const x = await maybe(`/alerts/${late}`); if (x?.status === "open") a.push(x) }      // satellite findings are dated when the picture was taken, not when they arrive
-  for (const x of a) { alerts.set(x.id, x); since = Math.max(since, x.ts) } drawAlerts(); emit("alerts", alerts);
+  for (const x of a) { alerts.set(x.id, x); newest = Math.max(newest, x.id) } drawAlerts(); emit("alerts", alerts);
 });
 function drawAlerts() { map?.getSource("alerts")?.setData(fc([...alerts.values()].filter(x => x.lat != null).map(x => feat(x.id, x.lon, x.lat, { a: x.id, s: x.severity, tip: `${ATYPE[x.type] || x.label}, ${(SEV[x.severity] || "").toLowerCase()} severity\n${alertName(x)}\n${plain(x.title)}` })))); pulses() }
 let rings = [];
@@ -295,7 +296,7 @@ $("#tools").onclick = e => { const k = e.target.closest("button")?.dataset.t; if
 export function toggleLayers(open = $("#layers").hidden) {
   if (open && early()) return;
   const p = $("#layers"); p.hidden = !open; $("[data-t=layers]")?.setAttribute("aria-expanded", open); if (!open) return $("[data-t=layers]")?.focus();
-  const ids = map.getStyle().layers.map(l => l.id); p.innerHTML = `<h2>Map layers</h2>` + Object.entries(LAYERS).filter(([k]) => !k.endsWith("-") || ids.some(i => i.startsWith(k))).map(([k, [l]]) => `<label><input type="checkbox" data-l="${k}" ${on[k] ? "checked" : ""}>${l}</label>`).join(""); $("input", p).focus();
+  const ids = map.getStyle().layers.map(l => l.id); p.innerHTML = `<h2>Map layers</h2>` + Object.entries(LAYERS).filter(([k]) => !k.endsWith("-") || ids.some(i => i.startsWith(k))).map(([k, [l]]) => `<label><input type="checkbox" data-l="${k}" ${on[k] ? "checked" : ""}>${l}</label>`).join("") + `<h2>Symbols</h2><ul class="key">${KEY.map(([c, t]) => `<li><i class="${c}"></i>${t}</li>`).join("")}</ul>`; $("input", p).focus();
 }
 $("#layers").onchange = e => setLayer(e.target.dataset.l, e.target.checked);
 

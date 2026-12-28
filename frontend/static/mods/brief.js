@@ -22,12 +22,12 @@ export function prose(t, ctx) {
 }
 
 export function init(ctx) {
-  ctx0 = ctx; ctx.map.addSource("brief-at", { type: "geojson", data: ctx.fc([]) });
+  ctx0 = ctx; if (!ctx.map) return; ctx.map.addSource("brief-at", { type: "geojson", data: ctx.fc([]) });
   ctx.map.addLayer({ id: "brief-at", type: "circle", source: "brief-at", paint: { "circle-radius": 13, "circle-color": "#9fd0ee", "circle-opacity": .16, "circle-stroke-color": "#9fd0ee", "circle-stroke-width": 2 } });
 }
-export function cleanup() { writing?.abort(); ctx0?.map.getSource("brief-at")?.setData(ctx0.fc([])) }
+export function cleanup() { writing?.abort(); ctx0?.map?.getSource("brief-at")?.setData(ctx0.fc([])) }
 function go(e, ctx) {
-  if (e?.lat == null) return; ctx.map.getSource("brief-at")?.setData(ctx.fc([ctx.feat(1, e.lon, e.lat, {})]));
+  if (e?.lat == null || !ctx.map) return; ctx.map.getSource("brief-at")?.setData(ctx.fc([ctx.feat(1, e.lon, e.lat, {})]));
   const at = { center: [e.lon, e.lat], zoom: Math.max(ctx.map.getZoom(), 8.5) }; matchMedia("(prefers-reduced-motion:reduce)").matches ? ctx.map.jumpTo(at) : ctx.map.flyTo({ ...at, duration: 900 });
 }
 

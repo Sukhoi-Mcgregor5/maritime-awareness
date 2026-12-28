@@ -38,7 +38,7 @@ async def poll(on_message, on_state):
     since, meta = 0, 0
     with httpx.Client(base_url=BASE, timeout=40, limits=httpx.Limits(keepalive_expiry=150), headers={"Digitraffic-User": "maritime-awareness"}) as c:
         def rows(path, make, find=lambda d: d, **q):
-            """(messages, records). A record that cannot be read is left out: it would otherwise stop every poll it is in."""
+            """Messages. A record that cannot be read is left out: it would otherwise stop every poll it is in."""
             r = fetch.get(path, c, limit=40 << 20, seconds=60, params=q); r.raise_for_status()
             out, records = [], find(r.json())
             for x in records:

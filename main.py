@@ -167,7 +167,7 @@ class Edge:
             if m["type"] == "http.response.start":
                 h = m["headers"] = list(m.get("headers", []))
                 have = {k.lower() for k, _ in h}
-                h += [(b"content-security-policy", CSP.encode()), (b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"same-origin"),
+                h += [(b"content-security-policy", CSP.encode() if not path.startswith("/api/") else b"default-src 'none'; frame-ancestors 'none'"), (b"x-content-type-options", b"nosniff"), (b"referrer-policy", b"same-origin"),
                       (b"strict-transport-security", b"max-age=31536000")]
                 if b"cache-control" not in have:
                     h.append((b"cache-control", b"public, max-age=31536000, immutable" if path.startswith("/static/vendor/") else b"no-cache" if not path.startswith("/api") else b"no-store"))
@@ -181,7 +181,7 @@ class Edge:
         if b"transfer-encoding" in have or not n.isdigit() or len(n) > 9 or int(n) > MAX_BODY: return await refuse(413, "Request too large")
         n = int(n) if int(n) > SMALL else 0
         if self.held + n > HELD: return await refuse(503, "The server is busy. Try again in a few seconds.")
-        if self.open[who] >= EACH: return await refuse(429, "Too many requests at once. Try again in a few seconds.")
+        if self.open[who] >= EACH and path != "/healthz": return await refuse(429, "Too many requests at once. Try again in a few seconds.")
         reply.packs.set(b"gzip" in have.get(b"accept-encoding", b""))
         self.held += n; self.open[who] += 1
 

@@ -269,8 +269,8 @@ def _alert(a):
     return a | {"details": json.loads(a["details"] or "{}"), "label": ALERT_TYPES.get(a["type"], a["type"]), "flag": flag_of(a["mmsi"] or 0)}
 
 
-def alerts_query(status="open", type="", min_severity=0, q="", since=0, limit=100, offset=0):
-    c, a = ["severity>=?", "ts>=?"], [min_severity, since]
+def alerts_query(status="open", type="", min_severity=0, q="", since=0, limit=100, offset=0, after=0):
+    c, a = ["severity>=?", "ts>=?", "id>?"], [min_severity, since, after]
     if status: c.append("status=?"); a.append(status)
     if type: c.append("type=?"); a.append(type)
     if q: c.append("(instr(upper(name),upper(?)) OR instr(mmsi,?) OR instr(upper(title),upper(?)))"); a += [q] * 3
@@ -281,8 +281,9 @@ def alerts_query(status="open", type="", min_severity=0, q="", since=0, limit=10
 
 @router.get("/alerts")
 def alerts(status: Literal["", "open", "ack", "closed"] = "open", type: str = "", min_severity: int = Query(0, ge=0, le=4), q: str = Query("", max_length=60), since: Moment = 0,
-           limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0, le=10**6)):
-    return alerts_query(status, type, min_severity, q, since, limit, offset)
+           limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0, le=10**6), after: int = Query(0, ge=0, le=2**62)):
+    """`after` returns alerts recorded later than that id. A gap is dated when the ship fell silent, so `since` alone would miss it."""
+    return alerts_query(status, type, min_severity, q, since, limit, offset, after)
 
 
 @router.get("/alerts.csv")

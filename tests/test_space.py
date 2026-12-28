@@ -304,3 +304,14 @@ def test_archive_is_only_for_checks_people_start(world, monkeypatch):
     e, found = scan(monkeypatch)                     # includes follow-up checks of ships that were not found
     assert e.alerts and space.passes(100)["remark"] == "" and not asked
     assert "request limit" in space.passes(100, archive=True)["remark"] and len(asked) == 1
+
+
+def test_a_picture_that_lies_about_its_size_is_refused():
+    import io
+    import numpy as np
+    from ingestion import imagery
+    good = io.BytesIO(); np.save(good, np.ones((2, 8, 9), np.uint8)); good = good.getvalue()
+    assert imagery._array(good, 8, 9).sum() == 144
+    huge = io.BytesIO(); np.lib.format.write_array_header_1_0(huge, {"descr": "<f8", "fortran_order": False, "shape": (2, 900000, 900000)})
+    for bad in (huge.getvalue(), good[:-5], b"", b"<html>", good.replace(b"NUMPY\x01", b"NUMPY\x09")):
+        with pytest.raises(imagery.Unavailable): imagery._array(bad, 8, 9)
