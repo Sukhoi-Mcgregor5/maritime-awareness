@@ -540,3 +540,14 @@ def test_an_alert_dated_in_the_past_is_still_picked_up():
     got = {r["id"] for r in db.read("SELECT id FROM alerts ORDER BY id DESC LIMIT 2")}; first, late = sorted(got)
     assert [x["id"] for x in alerts_query(after=first)["items"]] == [late]
     db.write("DELETE FROM alerts WHERE id IN (?,?)", (first, late))
+
+
+def test_request_limits():
+    import main
+    from fastapi.testclient import TestClient
+    c = TestClient(main.app)
+    r = c.post("/api/login", json={"username": "a" * 5000, "password": "x"})
+    assert r.status_code == 422 and len(r.content) < 500                    # errors never repeat the input
+    r = c.post("/api/login", json={"username": "a" * 2_000_000, "password": "x"})
+    assert r.status_code == 413 and len(r.content) < 100
+    assert c.post("/api/login", content=iter([b"{}"])).status_code == 413    # no stated length
